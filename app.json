@@ -1,17 +1,41 @@
 {
   "expo": {
-    "name": "casa-gemini",
+    "name": "CasaVoz Wi-Fi",
     "slug": "casa-gemini",
-    "version": "1.0.0",
+    "scheme": "casavoz",
+    "version": "1.1.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
-    "userInterfaceStyle": "light",
+    "userInterfaceStyle": "dark",
     "ios": {
-      "supportsTablet": true
+      "supportsTablet": true,
+      "bundleIdentifier": "com.casavoz.gemini",
+      "infoPlist": {
+        "NSMicrophoneUsageDescription": "CasaVoz usa el micrófono de tu celular para escuchar tus órdenes de voz sin necesidad de API Keys.",
+        "NSSpeechRecognitionUsageDescription": "CasaVoz transcribe tus órdenes de voz localmente en el celular para controlar tus dispositivos Wi-Fi.",
+        "NSLocalNetworkUsageDescription": "CasaVoz escanea los dispositivos reales conectados a tu red Wi-Fi (mDNS, UPnP, Smart TVs, luces y Home Assistant).",
+        "LSApplicationQueriesSchemes": [
+          "googleapp",
+          "ghome"
+        ],
+        "NSAppTransportSecurity": {
+          "NSAllowsLocalNetworking": true,
+          "NSAllowsArbitraryLoads": true
+        }
+      }
     },
     "android": {
+      "package": "com.casavoz.gemini",
+      "usesCleartextTraffic": true,
+      "permissions": [
+        "RECORD_AUDIO",
+        "INTERNET",
+        "ACCESS_NETWORK_STATE",
+        "ACCESS_WIFI_STATE",
+        "CHANGE_WIFI_MULTICAST_STATE"
+      ],
       "adaptiveIcon": {
-        "backgroundColor": "#E6F4FE",
+        "backgroundColor": "#111315",
         "foregroundImage": "./assets/android-icon-foreground.png",
         "backgroundImage": "./assets/android-icon-background.png",
         "monochromeImage": "./assets/android-icon-monochrome.png"
@@ -19,7 +43,24 @@
       "predictiveBackGestureEnabled": false
     },
     "web": {
-      "favicon": "./assets/favicon.png"
-    }
+      "favicon": "./assets/favicon.png",
+      "name": "CasaVoz Wi-Fi"
+    },
+    "plugins": [
+      [
+        "expo-speech-recognition",
+        {
+          "microphonePermission": "Permite a CasaVoz escuchar tus comandos de voz en español directamente en tu celular.",
+          "speechRecognitionPermission": "Permite a CasaVoz reconocer tus comandos de voz sin usar API Keys externas."
+        }
+      ],
+      [
+        "expo-audio",
+        {
+          "microphonePermission": "Permite a CasaVoz escuchar tus órdenes de voz para controlar tus dispositivos Wi-Fi."
+        }
+      ],
+      "expo-secure-store"
+    ]
   }
 }
