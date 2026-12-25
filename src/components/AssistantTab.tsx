@@ -36,12 +36,13 @@ interface AssistantTabProps {
 }
 
 const QUICK_PROMPTS = [
-  'Escanear Wi‑Fi',
-  '¿Qué dispositivos están conectados?',
+  'Prende la tele',
+  'Apaga la tele',
+  'Prende las luces',
   'Apaga todas las luces',
-  'Pon el aire a 22 grados',
-  'Abre Netflix en la tele',
-  'Enviar a mi App Gemini',
+  'Sube el volumen',
+  'Abre YouTube en la tele',
+  'Escanear Wi‑Fi',
 ];
 
 export const AssistantTab: React.FC<AssistantTabProps> = ({
@@ -147,7 +148,7 @@ export const AssistantTab: React.FC<AssistantTabProps> = ({
         return;
       }
       ExpoSpeechRecognitionModule.start({
-        lang: 'es-ES',
+        lang: 'es-419',
         interimResults: true,
         maxAlternatives: 1,
         continuous: false,
@@ -349,9 +350,16 @@ export const AssistantTab: React.FC<AssistantTabProps> = ({
                         <Ionicons
                           name={act.success ? 'checkmark-circle' : 'alert-circle'}
                           size={15}
-                          color={act.success ? Palette.emerald : Palette.danger}
+                          color={act.success ? Palette.emerald : Palette.amber}
                         />
-                        <Text style={styles.actionSummary}>{act.summary}</Text>
+                        <Text
+                          style={[
+                            styles.actionSummary,
+                            !act.success && { color: Palette.amber },
+                          ]}
+                        >
+                          {act.summary}
+                        </Text>
                       </View>
                     ))}
                   </View>

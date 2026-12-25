@@ -2,6 +2,7 @@ import { NativeModule, requireOptionalNativeModule } from 'expo';
 import {
   GeminiAppLaunchResult,
   LanScannerModuleEvents,
+  NativeCommandResult,
   NativeLanHost,
   NativeWifiInfo,
 } from './LanScanner.types';
@@ -13,6 +14,22 @@ declare class LanScannerNativeModule extends NativeModule<LanScannerModuleEvents
   isGeminiAppInstalledAsync(): Promise<boolean>;
   openGeminiVoiceOverlayAsync(): Promise<GeminiAppLaunchResult>;
   sendToGeminiAppAsync(prompt: string): Promise<GeminiAppLaunchResult>;
+  sendWakeOnLanAsync(macAddress: string, broadcastIp: string): Promise<NativeCommandResult>;
+  kasaCommandAsync(ip: string, payloadJson: string): Promise<NativeCommandResult>;
+  samsungTvCommandAsync(ip: string, keyCmd: string, savedToken: string): Promise<NativeCommandResult>;
+  lgWebOsCommandAsync(
+    ip: string,
+    uri: string,
+    payloadJson: string,
+    clientKey: string
+  ): Promise<NativeCommandResult>;
+  tuyaLocalCommandAsync(
+    ip: string,
+    deviceId: string,
+    localKey: string,
+    dpsJson: string,
+    version: string
+  ): Promise<NativeCommandResult>;
 }
 
 export default requireOptionalNativeModule<LanScannerNativeModule>('LanScanner');

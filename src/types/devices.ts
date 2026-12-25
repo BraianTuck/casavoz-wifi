@@ -13,12 +13,24 @@ export type DeviceCategory =
 export type DeviceProtocol =
   | 'home_assistant'
   | 'shelly'
-  | 'roku'
-  | 'hue'
-  | 'chromecast'
-  | 'tuya_lan'
+  | 'tasmota'
+  | 'sonoff_diy'
+  | 'wled'
+  | 'esphome'
+  | 'kasa_lan'
   | 'tapo_lan'
+  | 'tuya_lan'
+  | 'hue_bridge'
+  | 'hue'
+  | 'roku'
+  | 'samsung_tv'
+  | 'lg_webos'
+  | 'sony_bravia'
+  | 'chromecast'
   | 'upnp_tv'
+  | 'upnp_speaker'
+  | 'wol_pc'
+  | 'custom_http'
   | 'lan_http'
   | 'lan_host'
   | 'demo';
@@ -32,6 +44,7 @@ export interface SmartDevice {
   protocol: DeviceProtocol;
   ip?: string;
   port?: number;
+  mac?: string;
   openPorts?: number[];
   hostname?: string;
   discoverySource?: string;
@@ -39,6 +52,22 @@ export interface SmartDevice {
   model?: string;
   online: boolean;
   isOn: boolean;
+  // Pairing & authentication for direct LAN control
+  needsPairing?: boolean;
+  pairingHint?: string;
+  authToken?: string;
+  bridgeIp?: string;
+  hueLightId?: string;
+  tuyaDeviceId?: string;
+  tuyaLocalKey?: string;
+  tuyaVersion?: '3.3' | '3.1';
+  tuyaDpId?: string;
+  upnpRenderingUrl?: string;
+  upnpAvTransportUrl?: string;
+  customOnUrl?: string;
+  customOffUrl?: string;
+  customMethod?: 'GET' | 'POST';
+  userCustomized?: boolean;
   // Light attributes
   brightness?: number; // 0 - 100
   colorHex?: string;
@@ -67,11 +96,22 @@ export type CommandType =
   | 'set_brightness'
   | 'set_color'
   | 'set_volume'
+  | 'volume_up'
+  | 'volume_down'
   | 'mute'
   | 'unmute'
   | 'media_play'
   | 'media_pause'
   | 'launch_app'
+  | 'nav_up'
+  | 'nav_down'
+  | 'nav_left'
+  | 'nav_right'
+  | 'nav_select'
+  | 'nav_back'
+  | 'nav_home'
+  | 'wake_on_lan'
+  | 'pair'
   | 'set_temperature'
   | 'set_hvac_mode'
   | 'activate';

@@ -8,6 +8,7 @@ export interface NativeWifiInfo {
 export interface NativeLanHost {
   ip: string;
   hostname: string;
+  mac?: string;
   openPorts: number[];
   mdnsServices: string[];
   mdnsName: string;
@@ -25,6 +26,13 @@ export interface NativeScanProgressEvent {
 export interface GeminiAppLaunchResult {
   launched: boolean;
   method: string;
+  message: string;
+}
+
+export interface NativeCommandResult {
+  ok: boolean;
+  token?: string;
+  response?: string;
   message: string;
 }
 

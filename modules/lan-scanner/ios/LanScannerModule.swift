@@ -6,7 +6,7 @@ import UIKit
 public class LanScannerModule: Module {
 
   private static let probePorts: [UInt16] = [
-    53, 80, 443, 8080, 8443, 8123, 6668, 9999, 20002, 8008, 8009, 8060, 1400, 1883, 554, 22, 445, 62078
+    53, 80, 443, 3000, 3001, 6668, 8001, 8002, 8008, 8009, 8060, 8080, 8081, 8443, 8123, 9999, 20002, 1400, 1883, 554, 22, 445, 62078
   ]
 
   private func detectWifiInfo() -> [String: Any] {
@@ -107,6 +107,56 @@ public class LanScannerModule: Module {
     return ""
   }
 
+  private func sendWakeOnLan(rawMac: String, broadcastIp: String) -> [String: Any] {
+    let hex = rawMac.filter { $0.isHexDigit }
+    guard hex.count == 12 else {
+      return ["ok": false, "message": "MAC inválida: \(rawMac)"]
+    }
+    var macBytes = [UInt8]()
+    var idx = hex.startIndex
+    for _ in 0..<6 {
+      let next = hex.index(idx, offsetBy: 2)
+      if let b = UInt8(hex[idx..<next], radix: 16) {
+        macBytes.append(b)
+      }
+      idx = next
+    }
+    guard macBytes.count == 6 else {
+      return ["ok": false, "message": "MAC inválida"]
+    }
+    var packet = [UInt8](repeating: 0xFF, count: 6)
+    for _ in 0..<16 {
+      packet.append(contentsOf: macBytes)
+    }
+
+    let sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+    if sock < 0 {
+      return ["ok": false, "message": "No se pudo abrir socket UDP"]
+    }
+    defer { close(sock) }
+    var yes: Int32 = 1
+    setsockopt(sock, SOL_SOCKET, SO_BROADCAST, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+    let targetIp = broadcastIp.isEmpty ? "255.255.255.255" : broadcastIp
+    var addr = sockaddr_in()
+    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    addr.sin_family = sa_family_t(AF_INET)
+    addr.sin_port = UInt16(9).bigEndian
+    _ = inet_pton(AF_INET, targetIp, &addr.sin_addr)
+
+    let sent = packet.withUnsafeBytes { bufPtr in
+      withUnsafePointer(to: &addr) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+          sendto(sock, bufPtr.baseAddress, packet.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+        }
+      }
+    }
+    return [
+      "ok": sent > 0,
+      "message": sent > 0 ? "Wake-on-LAN enviado a \(rawMac)" : "Error enviando paquete UDP"
+    ]
+  }
+
   public func definition() -> ModuleDefinition {
     Name("LanScanner")
 
@@ -139,6 +189,7 @@ public class LanScannerModule: Module {
       return [
         "ip": ip,
         "hostname": self.reverseDns(ip: ip),
+        "mac": "",
         "openPorts": openPorts,
         "mdnsServices": [String](),
         "mdnsName": "",
@@ -170,7 +221,7 @@ public class LanScannerModule: Module {
           var openPorts: [Int] = []
 
           for port in Self.probePorts {
-            if self.tcpConnectProbe(ip: ip, port: port, timeoutMs: 140) {
+            if self.tcpConnectProbe(ip: ip, port: port, timeoutMs: 130) {
               openPorts.append(Int(port))
             }
           }
@@ -186,6 +237,7 @@ public class LanScannerModule: Module {
             let entry: [String: Any] = [
               "ip": ip,
               "hostname": hostname,
+              "mac": "",
               "openPorts": openPorts,
               "mdnsServices": [String](),
               "mdnsName": "",
@@ -219,10 +271,30 @@ public class LanScannerModule: Module {
       }
     }
 
+    AsyncFunction("sendWakeOnLanAsync") { (macAddress: String, broadcastIp: String) -> [String: Any] in
+      return self.sendWakeOnLan(rawMac: macAddress, broadcastIp: broadcastIp)
+    }
+
+    AsyncFunction("kasaCommandAsync") { (_: String, _: String) -> [String: Any] in
+      return ["ok": false, "message": "Control TCP Kasa requiere motor Android o Home Assistant en iOS."]
+    }
+
+    AsyncFunction("samsungTvCommandAsync") { (_: String, _: String, _: String) -> [String: Any] in
+      return ["ok": false, "message": "Control TLS Samsung requiere Android o WebSocket ws://:8001."]
+    }
+
+    AsyncFunction("lgWebOsCommandAsync") { (_: String, _: String, _: String, _: String) -> [String: Any] in
+      return ["ok": false, "message": "Control TLS LG WebOS requiere Android o WebSocket ws://:3000."]
+    }
+
+    AsyncFunction("tuyaLocalCommandAsync") { (_: String, _: String, _: String, _: String, _: String) -> [String: Any] in
+      return ["ok": false, "message": "Control Tuya TCP local disponible en Android."]
+    }
+
     AsyncFunction("isGeminiAppInstalledAsync") { () -> Bool in
       var installed = false
       DispatchQueue.main.sync {
-        if let url = URL(string: "googleapp://") {
+        if let url = URL(string: "googlelegion://") ?? URL(string: "googleapp://") {
           installed = UIApplication.shared.canOpenURL(url)
         }
       }

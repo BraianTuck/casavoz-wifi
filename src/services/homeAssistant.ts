@@ -294,6 +294,14 @@ export async function executeHomeAssistantCommand(
       serviceName = 'volume_set';
       payload.volume_level = Math.max(0, Math.min(100, cmd.numericValue ?? 30)) / 100;
       break;
+    case 'volume_up':
+      serviceDomain = 'media_player';
+      serviceName = 'volume_up';
+      break;
+    case 'volume_down':
+      serviceDomain = 'media_player';
+      serviceName = 'volume_down';
+      break;
     case 'mute':
       serviceDomain = 'media_player';
       serviceName = 'volume_mute';

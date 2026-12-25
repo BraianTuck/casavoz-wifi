@@ -12,21 +12,41 @@ import {
   View,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import { DeviceCommand, SmartDevice, WifiScanProgress } from '../types/devices';
+import {
+  DeviceCommand,
+  DeviceProtocol,
+  ExecutedActionLog,
+  SmartDevice,
+  WifiScanProgress,
+} from '../types/devices';
 import { Palette } from '../theme/colors';
 import { DeviceCard } from './DeviceCard';
+import { DeviceConfigModal } from './DeviceConfigModal';
 import { sendDevicesToOfficialGeminiApp } from '../services/geminiAppBridge';
 
 interface DevicesTabProps {
   devices: SmartDevice[];
   scanProgress: WifiScanProgress;
   haConfigured: boolean;
-  onCommand: (cmd: DeviceCommand) => void;
+  onCommand: (cmd: DeviceCommand) => Promise<ExecutedActionLog[]>;
   onStartScan: () => void;
   onProbeSingleIp: (ip: string) => Promise<{ ok: boolean; message: string; canForceAddIp?: string }>;
-  onForceAddManualDevice: (ip: string, name: string, kind: 'roku' | 'shelly' | 'router') => void;
+  onForceAddManualDevice: (ip: string, name: string, protocol: DeviceProtocol) => void;
+  onUpdateDevice: (updated: SmartDevice) => void;
+  onDeleteDevice: (deviceId: string) => void;
   onSelectHaHubIp: (ip: string) => void;
 }
+
+const MANUAL_FORCE_OPTIONS: Array<{ label: string; protocol: DeviceProtocol; prefix: string }> = [
+  { label: '+ TV Samsung', protocol: 'samsung_tv', prefix: 'Samsung TV' },
+  { label: '+ TV LG WebOS', protocol: 'lg_webos', prefix: 'LG TV' },
+  { label: '+ Roku TV', protocol: 'roku', prefix: 'Roku TV' },
+  { label: '+ TP-Link Kasa', protocol: 'kasa_lan', prefix: 'Enchufe Kasa' },
+  { label: '+ Shelly', protocol: 'shelly', prefix: 'Shelly' },
+  { label: '+ Sonoff/Tasmota', protocol: 'tasmota', prefix: 'Sonoff' },
+  { label: '+ Tuya/Smart Life', protocol: 'tuya_lan', prefix: 'Smart Life' },
+  { label: '+ Luz WLED', protocol: 'wled', prefix: 'Luz WLED' },
+];
 
 export const DevicesTab: React.FC<DevicesTabProps> = ({
   devices,
@@ -36,6 +56,8 @@ export const DevicesTab: React.FC<DevicesTabProps> = ({
   onStartScan,
   onProbeSingleIp,
   onForceAddManualDevice,
+  onUpdateDevice,
+  onDeleteDevice,
   onSelectHaHubIp,
 }) => {
   const [selectedRoom, setSelectedRoom] = useState<string>('Todos');
@@ -48,6 +70,13 @@ export const DevicesTab: React.FC<DevicesTabProps> = ({
     canForceAddIp?: string;
   } | null>(null);
 
+  const [busyDeviceId, setBusyDeviceId] = useState<string | null>(null);
+  const [actionFeedback, setActionFeedback] = useState<{
+    ok: boolean;
+    text: string;
+  } | null>(null);
+  const [editingDevice, setEditingDevice] = useState<SmartDevice | null>(null);
+
   const isWebPreview = Platform.OS === 'web';
 
   const rooms = useMemo(() => {
@@ -55,6 +84,11 @@ export const DevicesTab: React.FC<DevicesTabProps> = ({
     devices.forEach((d) => set.add(d.room));
     return Array.from(set);
   }, [devices]);
+
+  const controllableCount = useMemo(
+    () => devices.filter((d) => d.controllable).length,
+    [devices]
+  );
 
   const filteredDevices = useMemo(() => {
     if (selectedRoom === 'Todos') return devices;
@@ -65,6 +99,22 @@ export const DevicesTab: React.FC<DevicesTabProps> = ({
     scanProgress.totalCount > 0
       ? Math.round((scanProgress.scannedCount / scanProgress.totalCount) * 100)
       : 0;
+
+  const handleCardCommand = async (cmd: DeviceCommand) => {
+    setBusyDeviceId(cmd.deviceId);
+    try {
+      const logs = await onCommand(cmd);
+      if (logs.length > 0) {
+        const first = logs[0];
+        setActionFeedback({
+          ok: first.success,
+          text: first.summary,
+        });
+      }
+    } finally {
+      setBusyDeviceId(null);
+    }
+  };
 
   const handleManualProbe = async () => {
     if (!manualIp.trim()) return;
@@ -87,7 +137,7 @@ export const DevicesTab: React.FC<DevicesTabProps> = ({
       link.click();
       document.body.removeChild(link);
     } else {
-      Linking.openURL('/CasaVoz-WiFi.apk');
+      Linking.openURL('https://github.com/BraianTuck/casavoz-wifi/raw/main/release/CasaVoz-WiFi.apk');
     }
   };
 
@@ -99,13 +149,12 @@ export const DevicesTab: React.FC<DevicesTabProps> = ({
           <View style={styles.webWarningRow}>
             <Ionicons name="phone-portrait-outline" size={20} color={Palette.amber} />
             <Text style={styles.webWarningTitle}>
-              Estás en la Vista Previa en la Nube (no conectada al Wi‑Fi de tu casa)
+              Vista Previa en la Nube (descarga el APK actualizado para controlar tu Wi‑Fi real)
             </Text>
           </View>
           <Text style={styles.webWarningDesc}>
-            Los navegadores HTTPS en la nube bloquean las conexiones a tu router local
-            (192.168.x.x). Instala el APK nativo en tu celular para que escanee automáticamente tu
-            Wi‑Fi real:
+            Para detectar y prender/apagar tus TVs, luces y enchufes reales, instala el APK en tu
+            celular conectado al Wi‑Fi de tu casa:
           </Text>
           <Pressable
             id="download-android-apk-button"
@@ -127,10 +176,8 @@ export const DevicesTab: React.FC<DevicesTabProps> = ({
           <View style={{ flex: 1 }}>
             <Text style={styles.radarTitle}>Wi‑Fi {scanProgress.subnetPrefix}.0/24</Text>
             <Text style={styles.radarMeta}>
-              IP: {scanProgress.localIp || 'Detectando...'} ·{' '}
-              {scanProgress.nativeEngine
-                ? 'Motor Nativo mDNS + SSDP + TCP'
-                : 'Vista Web (Instala APK en tu cel)'}
+              IP: {scanProgress.localIp || 'Detectando...'} · {controllableCount} controlables de{' '}
+              {devices.length}
             </Text>
           </View>
           <View style={styles.countBox}>
@@ -168,7 +215,7 @@ export const DevicesTab: React.FC<DevicesTabProps> = ({
               <Ionicons name="scan-outline" size={17} color="#111315" />
             )}
             <Text style={styles.scanBtnText}>
-              {scanProgress.scanning ? 'Escaneando tu Wi‑Fi...' : 'Escanear Wi‑Fi Real del Cel'}
+              {scanProgress.scanning ? 'Escaneando Wi‑Fi...' : 'Escanear y Detectar Controles'}
             </Text>
           </Pressable>
 
@@ -195,6 +242,36 @@ export const DevicesTab: React.FC<DevicesTabProps> = ({
           )}
         </View>
       </View>
+
+      {/* Live Command Result / Pairing Feedback Banner */}
+      {actionFeedback && (
+        <View
+          style={[
+            styles.feedbackBanner,
+            {
+              backgroundColor: actionFeedback.ok ? Palette.emeraldSoft : Palette.amberSoft,
+              borderColor: actionFeedback.ok ? Palette.emerald : Palette.amber,
+            },
+          ]}
+        >
+          <Ionicons
+            name={actionFeedback.ok ? 'checkmark-circle' : 'information-circle'}
+            size={18}
+            color={actionFeedback.ok ? Palette.emerald : Palette.amber}
+          />
+          <Text
+            style={[
+              styles.feedbackBannerText,
+              { color: actionFeedback.ok ? Palette.emerald : Palette.textPrimary },
+            ]}
+          >
+            {actionFeedback.text}
+          </Text>
+          <Pressable onPress={() => setActionFeedback(null)} hitSlop={10}>
+            <Ionicons name="close" size={17} color={Palette.textSecondary} />
+          </Pressable>
+        </View>
+      )}
 
       {/* Room Filter Chips */}
       {devices.length > 0 && (
@@ -226,12 +303,13 @@ export const DevicesTab: React.FC<DevicesTabProps> = ({
       <ScrollView style={styles.list} contentContainerStyle={styles.listContent}>
         {filteredDevices.length === 0 ? (
           <View style={styles.emptyBox}>
-            <Ionicons name="radio-outline" size={40} color={Palette.amber} />
-            <Text style={styles.emptyTitle}>Esperando escaneo en tu celular</Text>
+            <Ionicons name="power-outline" size={40} color={Palette.amber} />
+            <Text style={styles.emptyTitle}>Escanea tu Wi‑Fi para prender y apagar equipos</Text>
             <Text style={styles.emptySub}>
-              No necesitas escribir el nombre ni la contraseña de tu Wi‑Fi: al abrir la app
-              instalada en tu celular conectado a casa, lee automáticamente la red Wi‑Fi activa y
-              descubre todos tus equipos reales ({haConfigured ? 'y tu Home Assistant' : 'Tuya, Tapo, Shelly, Smart TVs, Chromecast, Roku, PCs y Home Assistant'}).
+              Control directo Wi‑Fi integrado para TVs Samsung, LG WebOS, Roku, Sony Bravia,
+              Chromecast/UPnP, enchufes y luces TP-Link Kasa, Shelly, Sonoff/Tasmota, WLED, Philips
+              Hue, Tuya Local, PCs Wake-on-LAN{' '}
+              {haConfigured ? 'y tu Home Assistant.' : 'y puente a Gemini / Google Home.'}
             </Text>
           </View>
         ) : (
@@ -239,28 +317,38 @@ export const DevicesTab: React.FC<DevicesTabProps> = ({
             <DeviceCard
               key={dev.id}
               device={dev}
-              onCommand={onCommand}
+              busy={busyDeviceId === dev.id}
+              onCommand={handleCardCommand}
+              onEditDevice={(d) => setEditingDevice(d)}
               onUseHaHubIp={onSelectHaHubIp}
             />
           ))
         )}
       </ScrollView>
 
+      {/* Device Configuration & Brand Selector Modal */}
+      <DeviceConfigModal
+        device={editingDevice}
+        visible={Boolean(editingDevice)}
+        onClose={() => setEditingDevice(null)}
+        onSave={onUpdateDevice}
+        onDelete={onDeleteDevice}
+      />
+
       {/* Manual IP / Subnet Probe Modal */}
       <Modal visible={showAddIp} transparent animationType="fade">
         <View style={styles.modalBackdrop}>
           <View style={styles.modalCard}>
-            <Text style={styles.modalTitle}>Probar IP o Subred Wi‑Fi</Text>
+            <Text style={styles.modalTitle}>Agregar Dispositivo por IP</Text>
             <Text style={styles.modalDesc}>
-              Ingresa una IP (ej. <Text style={styles.mono}>192.168.1.1</Text> o{' '}
-              <Text style={styles.mono}>192.168.1.50:8123</Text>) o una subred completa (ej.{' '}
-              <Text style={styles.mono}>192.168.0</Text>). No ingreses el nombre del Wi‑Fi.
+              Ingresa la IP local del equipo (ej. <Text style={styles.mono}>192.168.1.45</Text>) o
+              tu subred (<Text style={styles.mono}>192.168.0</Text>).
             </Text>
             <TextInput
               style={styles.modalInput}
               value={manualIp}
               onChangeText={setManualIp}
-              placeholder="Ej: 192.168.1.1 o 192.168.0"
+              placeholder="Ej: 192.168.1.45"
               placeholderTextColor={Palette.textMuted}
               autoCapitalize="none"
               autoCorrect={false}
@@ -284,36 +372,25 @@ export const DevicesTab: React.FC<DevicesTabProps> = ({
                 {probeResult.canForceAddIp && (
                   <View style={styles.forceAddGroup}>
                     <Text style={styles.forceAddLabel}>
-                      ¿Quieres registrar {probeResult.canForceAddIp} manualmente?
+                      Registrar {probeResult.canForceAddIp} directamente como:
                     </Text>
                     <View style={styles.forceAddRow}>
-                      <Pressable
-                        onPress={() => {
-                          onForceAddManualDevice(probeResult.canForceAddIp!, `Roku TV (${probeResult.canForceAddIp})`, 'roku');
-                          setShowAddIp(false);
-                        }}
-                        style={styles.forcePill}
-                      >
-                        <Text style={styles.forcePillText}>+ Roku TV</Text>
-                      </Pressable>
-                      <Pressable
-                        onPress={() => {
-                          onForceAddManualDevice(probeResult.canForceAddIp!, `Shelly (${probeResult.canForceAddIp})`, 'shelly');
-                          setShowAddIp(false);
-                        }}
-                        style={styles.forcePill}
-                      >
-                        <Text style={styles.forcePillText}>+ Shelly</Text>
-                      </Pressable>
-                      <Pressable
-                        onPress={() => {
-                          onForceAddManualDevice(probeResult.canForceAddIp!, `Equipo Wi‑Fi (${probeResult.canForceAddIp})`, 'router');
-                          setShowAddIp(false);
-                        }}
-                        style={styles.forcePill}
-                      >
-                        <Text style={styles.forcePillText}>+ Equipo LAN</Text>
-                      </Pressable>
+                      {MANUAL_FORCE_OPTIONS.map((opt) => (
+                        <Pressable
+                          key={opt.protocol}
+                          onPress={() => {
+                            onForceAddManualDevice(
+                              probeResult.canForceAddIp!,
+                              `${opt.prefix} (${probeResult.canForceAddIp})`,
+                              opt.protocol
+                            );
+                            setShowAddIp(false);
+                          }}
+                          style={styles.forcePill}
+                        >
+                          <Text style={styles.forcePillText}>{opt.label}</Text>
+                        </Pressable>
+                      ))}
                     </View>
                   </View>
                 )}
@@ -332,7 +409,7 @@ export const DevicesTab: React.FC<DevicesTabProps> = ({
                 {probingIp ? (
                   <ActivityIndicator size="small" color="#111315" />
                 ) : (
-                  <Text style={styles.modalConfirmText}>Probar</Text>
+                  <Text style={styles.modalConfirmText}>Detectar</Text>
                 )}
               </Pressable>
             </View>
@@ -391,7 +468,7 @@ const styles = StyleSheet.create({
   },
   radarCard: {
     margin: 14,
-    marginBottom: 10,
+    marginBottom: 8,
     padding: 14,
     backgroundColor: Palette.bgElevated,
     borderRadius: 16,
@@ -501,6 +578,23 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: Palette.sky,
   },
+  feedbackBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginHorizontal: 14,
+    marginBottom: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 12,
+    borderWidth: 1,
+    gap: 8,
+  },
+  feedbackBannerText: {
+    flex: 1,
+    fontSize: 12,
+    lineHeight: 17,
+    fontWeight: '600',
+  },
   filterBar: {
     paddingBottom: 8,
   },
@@ -549,6 +643,7 @@ const styles = StyleSheet.create({
     fontSize: 15,
     fontWeight: '700',
     marginTop: 10,
+    textAlign: 'center',
   },
   emptySub: {
     color: Palette.textSecondary,

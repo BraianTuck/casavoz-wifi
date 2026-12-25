@@ -291,6 +291,20 @@ export function applyDemoCommand(
         summary = `Volumen de ${copy.name} al ${vol}%`;
         break;
       }
+      case 'volume_up': {
+        const vol = Math.min(100, (copy.volume ?? 25) + 10);
+        copy.isOn = true;
+        copy.volume = vol;
+        copy.muted = false;
+        summary = `Volumen de ${copy.name} subido al ${vol}%`;
+        break;
+      }
+      case 'volume_down': {
+        const vol = Math.max(0, (copy.volume ?? 25) - 10);
+        copy.volume = vol;
+        summary = `Volumen de ${copy.name} bajado al ${vol}%`;
+        break;
+      }
       case 'mute':
         copy.muted = true;
         summary = `${copy.name} silenciado`;

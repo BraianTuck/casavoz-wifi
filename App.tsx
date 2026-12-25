@@ -9,7 +9,9 @@ import LanScannerModule from './modules/lan-scanner';
 import {
   AppSettings,
   ChatMessage,
+  DeviceCategory,
   DeviceCommand,
+  DeviceProtocol,
   ExecutedActionLog,
   SmartDevice,
   WifiScanProgress,
@@ -31,6 +33,7 @@ import {
 import {
   detectLocalNetworkInfo,
   executeDirectWifiCommand,
+  mergeScannedWithSavedDevices,
   parseManualNetworkInput,
   probeHostIp,
   scanLocalWifiSubnet,
@@ -66,7 +69,7 @@ function AppShell() {
     {
       id: 'welcome-1',
       role: 'assistant',
-      text: 'Sin API Keys ni equipos simulados: escanea los dispositivos reales del Wi‑Fi de tu celular en la pestaña Dispositivos, usa el micrófono nativo para órdenes rápidas o envía tu red directo a tu app oficial de Gemini.',
+      text: 'Escanea tu Wi‑Fi en la pestaña Red Wi‑Fi para prender, apagar y controlar tus Smart TVs (Samsung, LG, Roku, Sony, Chromecast), luces y enchufes (Kasa, Shelly, Sonoff/Tasmota, WLED, Hue, Tuya), o dímelo por voz aquí.',
       timestamp: Date.now(),
     },
   ]);
@@ -86,13 +89,20 @@ function AppShell() {
   const activeDevicesCount = useMemo(
     () =>
       allDevices.filter(
-        (d) => d.isOn && d.category !== 'sensor' && d.category !== 'network' && d.category !== 'scene'
+        (d) =>
+          d.controllable &&
+          d.isOn &&
+          d.category !== 'sensor' &&
+          d.category !== 'network' &&
+          d.category !== 'scene'
       ).length,
     [allDevices]
   );
 
   const devicesRef = useRef<SmartDevice[]>(allDevices);
   devicesRef.current = allDevices;
+  const lanDevicesRef = useRef<SmartDevice[]>(lanDevices);
+  lanDevicesRef.current = lanDevices;
   const settingsRef = useRef<AppSettings>(settings);
   settingsRef.current = settings;
 
@@ -157,9 +167,22 @@ function AppShell() {
               success: true,
             });
           } else {
-            const { updatedPatch, summary } = await executeDirectWifiCommand(target, cmd);
+            const { updatedPatch, summary, extraDevices } = await executeDirectWifiCommand(
+              target,
+              cmd
+            );
             setLanDevices((prev) => {
-              const next = prev.map((d) => (d.id === target.id ? { ...d, ...updatedPatch } : d));
+              const map = new Map(prev.map((d) => [d.id, d]));
+              const cur = map.get(target.id);
+              if (cur) {
+                map.set(target.id, { ...cur, ...updatedPatch });
+              }
+              if (extraDevices && extraDevices.length > 0) {
+                for (const ext of extraDevices) {
+                  map.set(ext.id, ext);
+                }
+              }
+              const next = Array.from(map.values());
               saveLanDevices(next);
               return next;
             });
@@ -221,29 +244,28 @@ function AppShell() {
             localIp: netInfo.ip,
           }));
           if (batchFound.length > 0) {
-            setLanDevices((prev) => {
-              const map = new Map(prev.map((d) => [d.id, d]));
-              batchFound.forEach((d) => map.set(d.id, d));
-              return Array.from(map.values());
-            });
+            setLanDevices((prev) => mergeScannedWithSavedDevices(prev, [...prev, ...batchFound]));
           }
         },
         controller.signal
       ),
     ]);
 
-    setLanDevices(() => {
-      saveLanDevices(scannedLan);
-      return scannedLan;
+    let finalMergedCount = scannedLan.length;
+    setLanDevices((prev) => {
+      const merged = mergeScannedWithSavedDevices(prev, scannedLan);
+      finalMergedCount = merged.length;
+      saveLanDevices(merged);
+      return merged;
     });
 
     setScanProgress((prev) => ({
       ...prev,
       scanning: false,
-      foundCount: scannedLan.length,
+      foundCount: finalMergedCount,
     }));
 
-    return haFetched.length + scannedLan.length;
+    return haFetched.length + finalMergedCount;
   }, [syncHomeAssistant]);
 
   useEffect(() => {
@@ -274,7 +296,6 @@ function AppShell() {
         await syncHomeAssistant(effectiveSettings.haUrl, effectiveSettings.haToken);
       }
 
-      // Auto-trigger real Wi-Fi scan on native phone launch!
       if (netInfo.nativeEngine && netInfo.isWifi) {
         setTimeout(() => {
           handleStartWifiScan();
@@ -287,7 +308,6 @@ function AppShell() {
     };
   }, [syncHomeAssistant, handleStartWifiScan]);
 
-  // Handle casavoz:// deep links from shortcuts or routines
   useEffect(() => {
     const handleUrl = (url: string | null) => {
       if (!url) return;
@@ -328,7 +348,7 @@ function AppShell() {
       if (parsed.kind === 'ssid_or_invalid') {
         return {
           ok: false,
-          message: `"${parsed.raw}" parece el nombre de tu red Wi‑Fi (SSID) o un formato no válido. No necesitas escribir el nombre de tu Wi‑Fi: instala el APK en tu celular conectado a tu Wi‑Fi, o ingresa una IP numérica como 192.168.1.1.`,
+          message: `"${parsed.raw}" parece el nombre del Wi‑Fi (SSID) o un texto no válido. Ingresa una IP numérica como 192.168.1.45 o una subred como 192.168.0.`,
         };
       }
 
@@ -340,7 +360,7 @@ function AppShell() {
         handleStartWifiScan();
         return {
           ok: true,
-          message: `Subred actualizada a ${parsed.subnetPrefix}.0/24. Iniciando escaneo completo de las 254 IPs...`,
+          message: `Subred actualizada a ${parsed.subnetPrefix}.0/24. Escaneando las 254 IPs...`,
         };
       }
 
@@ -350,58 +370,101 @@ function AppShell() {
           return {
             ok: false,
             canForceAddIp: parsed.ip,
-            message: `Estás en la Vista Previa Web en la nube: el navegador bloquea el acceso directo a tu IP local (${parsed.ip}). Descarga el APK de Android desde el botón verde arriba para escanear tu Wi‑Fi real desde tu celular.`,
+            message: `La Vista Previa Web en la nube no puede alcanzar tu IP local (${parsed.ip}). Puedes registrarla abajo o instalar el APK en tu celular.`,
           };
         }
         return {
           ok: false,
           canForceAddIp: parsed.ip,
-          message: `${parsed.ip} no respondió en los puertos estándar o tiene firewall activo. Verifica que tu celular esté en la misma subred Wi‑Fi.`,
+          message: `${parsed.ip} no respondió al sondeo automático. Si el equipo está apagado o con firewall, regístralo eligiendo su marca abajo:`,
         };
       }
 
       setLanDevices((prev) => {
-        const map = new Map(prev.map((d) => [d.id, d]));
-        found.forEach((d) => map.set(d.id, d));
-        const merged = Array.from(map.values());
+        const merged = mergeScannedWithSavedDevices(prev, [...prev, ...found]);
         saveLanDevices(merged);
         return merged;
       });
       return {
         ok: true,
-        message: `Detectado en Wi‑Fi: ${found.map((d) => `${d.name} (${d.manufacturer || 'LAN'})`).join(', ')}`,
+        message: `Detectado: ${found.map((d) => `${d.name} (${d.manufacturer || 'Wi‑Fi'})`).join(', ')}`,
       };
     },
     [handleStartWifiScan]
   );
 
   const handleForceAddManualDevice = useCallback(
-    (ip: string, name: string, kind: 'roku' | 'shelly' | 'router') => {
+    (ip: string, name: string, protocol: DeviceProtocol) => {
+      const categoryByProto: Partial<Record<DeviceProtocol, DeviceCategory>> = {
+        samsung_tv: 'tv',
+        lg_webos: 'tv',
+        roku: 'tv',
+        sony_bravia: 'tv',
+        chromecast: 'tv',
+        upnp_tv: 'tv',
+        upnp_speaker: 'speaker',
+        wled: 'light',
+        hue_bridge: 'light',
+      };
+      const category = categoryByProto[protocol] || 'switch';
+      const needsPairing =
+        protocol === 'samsung_tv' ||
+        protocol === 'lg_webos' ||
+        protocol === 'tuya_lan' ||
+        protocol === 'hue_bridge';
+
       const manualDev: SmartDevice = {
-        id: `manual_${kind}:${ip}`,
+        id: `manual_${protocol}:${ip}`,
         name,
-        room: 'Wi‑Fi Directo',
-        category: kind === 'roku' ? 'tv' : kind === 'shelly' ? 'switch' : 'network',
-        protocol: kind === 'roku' ? 'roku' : kind === 'shelly' ? 'shelly' : 'lan_host',
+        room: category === 'tv' || category === 'speaker' ? 'TV y Audio' : 'Luces y Enchufes',
+        category,
+        protocol,
         ip,
-        port: kind === 'roku' ? 8060 : 80,
         discoverySource: 'IP Manual',
-        manufacturer: kind === 'roku' ? 'Roku' : kind === 'shelly' ? 'Shelly' : 'Red Local',
+        manufacturer: protocol.replace('_', ' ').toUpperCase(),
         online: true,
-        isOn: kind !== 'shelly',
-        sources: kind === 'roku' ? ['Home', 'Netflix', 'YouTube'] : undefined,
-        controllable: kind === 'roku' || kind === 'shelly',
+        isOn: false,
+        needsPairing,
+        userCustomized: true,
+        sources:
+          category === 'tv'
+            ? ['YouTube', 'Netflix', 'Disney+', 'Prime', 'Spotify']
+            : undefined,
+        controllable: protocol !== 'lan_host',
       };
       setLanDevices((prev) => {
-        const map = new Map(prev.map((d) => [d.id, d]));
-        map.set(manualDev.id, manualDev);
-        const merged = Array.from(map.values());
+        const filtered = prev.filter((d) => d.ip !== ip || d.protocol === 'hue');
+        const merged = [...filtered, manualDev];
         saveLanDevices(merged);
         return merged;
       });
     },
     []
   );
+
+  const handleUpdateDevice = useCallback((updated: SmartDevice) => {
+    if (updated.protocol === 'demo') {
+      setDemoDevices((prev) => prev.map((d) => (d.id === updated.id ? updated : d)));
+      return;
+    }
+    if (updated.protocol === 'home_assistant') {
+      setHaDevices((prev) => prev.map((d) => (d.id === updated.id ? updated : d)));
+      return;
+    }
+    setLanDevices((prev) => {
+      const next = prev.map((d) => (d.id === updated.id ? updated : d));
+      saveLanDevices(next);
+      return next;
+    });
+  }, []);
+
+  const handleDeleteDevice = useCallback((deviceId: string) => {
+    setLanDevices((prev) => {
+      const next = prev.filter((d) => d.id !== deviceId);
+      saveLanDevices(next);
+      return next;
+    });
+  }, []);
 
   const handleSendTextCommand = useCallback(
     async (text: string, isVoice = false) => {
@@ -464,15 +527,12 @@ function AppShell() {
     [syncHomeAssistant]
   );
 
-  const handleSelectHaHubIp = useCallback(
-    async (ip: string) => {
-      const next = { ...settingsRef.current, haUrl: `http://${ip}:8123` };
-      setSettings(next);
-      await saveSettings(next);
-      setActiveTab('settings');
-    },
-    []
-  );
+  const handleSelectHaHubIp = useCallback(async (ip: string) => {
+    const next = { ...settingsRef.current, haUrl: `http://${ip}:8123` };
+    setSettings(next);
+    await saveSettings(next);
+    setActiveTab('settings');
+  }, []);
 
   const handleTestHa = useCallback(
     async (url: string, token: string) => {
@@ -506,7 +566,7 @@ function AppShell() {
             </View>
             <View>
               <Text style={styles.appTitle}>CasaVoz Wi‑Fi</Text>
-              <Text style={styles.appSubtitle}>Escáner Real + Puente App Gemini</Text>
+              <Text style={styles.appSubtitle}>Control Directo + Voz + Gemini</Text>
             </View>
           </View>
 
@@ -523,14 +583,14 @@ function AppShell() {
               devices={allDevices}
               scanProgress={scanProgress}
               haConfigured={haConfigured}
-              onCommand={(cmd) => {
-                executeCommands([cmd]);
-              }}
+              onCommand={(cmd) => executeCommands([cmd])}
               onStartScan={() => {
                 handleStartWifiScan();
               }}
               onProbeSingleIp={handleProbeSingleIp}
               onForceAddManualDevice={handleForceAddManualDevice}
+              onUpdateDevice={handleUpdateDevice}
+              onDeleteDevice={handleDeleteDevice}
               onSelectHaHubIp={handleSelectHaHubIp}
             />
           )}

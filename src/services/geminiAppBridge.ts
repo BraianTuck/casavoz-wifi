@@ -104,6 +104,24 @@ export async function sendDevicesToOfficialGeminiApp(
 }
 
 /**
+ * Sends a single smart-home action (e.g. "@Google Home Enciende Luz Dormitorio")
+ * directly to the installed official Gemini app for cloud-linked devices (Tapo / Smart Life / Google Nest).
+ */
+export async function sendDirectOrderToGeminiApp(
+  orderText: string
+): Promise<{ ok: boolean; message: string }> {
+  if (LanScannerModule) {
+    try {
+      const res = await LanScannerModule.sendToGeminiAppAsync(orderText);
+      return { ok: res.launched, message: res.message };
+    } catch {
+      // fall through
+    }
+  }
+  return launchOfficialGeminiVoice();
+}
+
+/**
  * Parses deep links like:
  * - casavoz://cmd?action=turn_off&target=living
  * - casavoz://scan
