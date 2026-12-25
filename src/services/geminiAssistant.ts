@@ -55,9 +55,21 @@ function matchesDevice(lowerClause: string, dev: SmartDevice, mentionedRoom?: st
   const isPc = dev.protocol === 'wol_pc';
   const matchedByType =
     (dev.category === 'light' &&
-      ['luz', 'luces', 'foco', 'focos', 'lampara', 'velador', 'tira', 'wled', 'hue'].some((k) =>
-        lowerClause.includes(k)
-      )) ||
+      [
+        'luz',
+        'luces',
+        'foco',
+        'focos',
+        'lampara',
+        'velador',
+        'tira',
+        'wled',
+        'hue',
+        'wiz',
+        'tapo',
+        'yeelight',
+        'xiaomi',
+      ].some((k) => lowerClause.includes(k))) ||
     (dev.category === 'tv' &&
       [
         'tele',
@@ -72,17 +84,22 @@ function matchesDevice(lowerClause: string, dev: SmartDevice, mentionedRoom?: st
         'bravia',
         'sony',
         'chromecast',
+        'panavox',
       ].some((k) => lowerClause.includes(k))) ||
     (dev.category === 'climate' &&
-      ['aire', 'clima', 'acondicionado'].some((k) => lowerClause.includes(k))) ||
+      ['aire', 'clima', 'acondicionado', 'split', 'estufa', 'panavox', 'gree', 'midea'].some((k) =>
+        lowerClause.includes(k)
+      )) ||
     (dev.category === 'speaker' &&
-      ['parlante', 'altavoz', 'musica', 'sonos', 'nest'].some((k) => lowerClause.includes(k))) ||
+      ['parlante', 'altavoz', 'musica', 'sonos', 'nest', 'alexa', 'echo'].some((k) =>
+        lowerClause.includes(k)
+      )) ||
     (isPc &&
       ['compu', 'computadora', 'pc', 'laptop'].some((k) => lowerClause.includes(k))) ||
     (dev.category === 'switch' &&
       !isPc &&
-      ['enchufe', 'interruptor', 'toma', 'shelly', 'kasa', 'sonoff', 'tasmota', 'tuya'].some((k) =>
-        lowerClause.includes(k)
+      ['enchufe', 'interruptor', 'toma', 'shelly', 'kasa', 'sonoff', 'tasmota', 'tuya', 'tapo'].some(
+        (k) => lowerClause.includes(k)
       ));
 
   if (!matchedByName && !matchedByType) return false;

@@ -396,6 +396,16 @@ function AppShell() {
   const handleForceAddManualDevice = useCallback(
     (ip: string, name: string, protocol: DeviceProtocol) => {
       const categoryByProto: Partial<Record<DeviceProtocol, DeviceCategory>> = {
+        gree_ac: 'climate',
+        midea_ac: 'climate',
+        broadlink: 'climate',
+        wiz_lan: 'light',
+        yeelight: 'light',
+        miio_lan: 'light',
+        tuya_lan: 'light',
+        tapo_lan: 'light',
+        govee_lan: 'light',
+        lifx_lan: 'light',
         samsung_tv: 'tv',
         lg_webos: 'tv',
         roku: 'tv',
@@ -407,16 +417,16 @@ function AppShell() {
         hue_bridge: 'light',
       };
       const category = categoryByProto[protocol] || 'switch';
-      const needsPairing =
-        protocol === 'samsung_tv' ||
-        protocol === 'lg_webos' ||
-        protocol === 'tuya_lan' ||
-        protocol === 'hue_bridge';
 
       const manualDev: SmartDevice = {
         id: `manual_${protocol}:${ip}`,
         name,
-        room: category === 'tv' || category === 'speaker' ? 'TV y Audio' : 'Luces y Enchufes',
+        room:
+          category === 'climate'
+            ? 'Clima'
+            : category === 'tv' || category === 'speaker'
+            ? 'TV y Audio'
+            : 'Luces y Enchufes',
         category,
         protocol,
         ip,
@@ -424,8 +434,10 @@ function AppShell() {
         manufacturer: protocol.replace('_', ' ').toUpperCase(),
         online: true,
         isOn: false,
-        needsPairing,
+        needsPairing: false,
         userCustomized: true,
+        temperature: category === 'climate' ? 23 : undefined,
+        hvacMode: category === 'climate' ? 'cool' : undefined,
         sources:
           category === 'tv'
             ? ['YouTube', 'Netflix', 'Disney+', 'Prime', 'Spotify']

@@ -14,6 +14,8 @@ export interface NativeLanHost {
   mdnsName: string;
   ssdpServer: string;
   ssdpLocation: string;
+  protoHint?: string;
+  protoMeta?: string;
   latencyMs: number;
 }
 

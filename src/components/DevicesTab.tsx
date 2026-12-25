@@ -38,14 +38,18 @@ interface DevicesTabProps {
 }
 
 const MANUAL_FORCE_OPTIONS: Array<{ label: string; protocol: DeviceProtocol; prefix: string }> = [
+  { label: '+ Aire Panavox/Gree', protocol: 'gree_ac', prefix: 'Aire Acondicionado' },
+  { label: '+ Aire Midea', protocol: 'midea_ac', prefix: 'Aire Acondicionado' },
+  { label: '+ Foco WiZ', protocol: 'wiz_lan', prefix: 'Luz WiZ' },
+  { label: '+ Smart Life/Tuya', protocol: 'tuya_lan', prefix: 'Luz Smart Life' },
+  { label: '+ TP-Link Tapo', protocol: 'tapo_lan', prefix: 'Luz Tapo' },
+  { label: '+ TP-Link Kasa', protocol: 'kasa_lan', prefix: 'Enchufe Kasa' },
+  { label: '+ Xiaomi/Yeelight', protocol: 'yeelight', prefix: 'Luz Xiaomi' },
   { label: '+ TV Samsung', protocol: 'samsung_tv', prefix: 'Samsung TV' },
   { label: '+ TV LG WebOS', protocol: 'lg_webos', prefix: 'LG TV' },
+  { label: '+ TV Panavox/Cast', protocol: 'chromecast', prefix: 'Smart TV' },
   { label: '+ Roku TV', protocol: 'roku', prefix: 'Roku TV' },
-  { label: '+ TP-Link Kasa', protocol: 'kasa_lan', prefix: 'Enchufe Kasa' },
   { label: '+ Shelly', protocol: 'shelly', prefix: 'Shelly' },
-  { label: '+ Sonoff/Tasmota', protocol: 'tasmota', prefix: 'Sonoff' },
-  { label: '+ Tuya/Smart Life', protocol: 'tuya_lan', prefix: 'Smart Life' },
-  { label: '+ Luz WLED', protocol: 'wled', prefix: 'Luz WLED' },
 ];
 
 export const DevicesTab: React.FC<DevicesTabProps> = ({

@@ -26,31 +26,35 @@ const DRIVER_OPTIONS: Array<{
   defaultCategory: DeviceCategory;
   controllable: boolean;
 }> = [
-  { protocol: 'samsung_tv', label: 'Samsung Smart TV', defaultCategory: 'tv', controllable: true },
-  { protocol: 'lg_webos', label: 'LG WebOS TV', defaultCategory: 'tv', controllable: true },
-  { protocol: 'roku', label: 'Roku TV / Stick', defaultCategory: 'tv', controllable: true },
-  { protocol: 'sony_bravia', label: 'Sony Bravia TV', defaultCategory: 'tv', controllable: true },
-  { protocol: 'chromecast', label: 'Chromecast / Google TV', defaultCategory: 'tv', controllable: true },
-  { protocol: 'upnp_tv', label: 'TV UPnP / DLNA', defaultCategory: 'tv', controllable: true },
-  { protocol: 'upnp_speaker', label: 'Parlante UPnP / Sonos', defaultCategory: 'speaker', controllable: true },
-  { protocol: 'kasa_lan', label: 'TP-Link Kasa (:9999)', defaultCategory: 'switch', controllable: true },
+  { protocol: 'wiz_lan', label: 'Foco / Enchufe WiZ', defaultCategory: 'light', controllable: true },
+  { protocol: 'gree_ac', label: 'Aire Panavox / Gree', defaultCategory: 'climate', controllable: true },
+  { protocol: 'midea_ac', label: 'Aire Panavox / Midea', defaultCategory: 'climate', controllable: true },
+  { protocol: 'tuya_lan', label: 'Smart Life / Tuya', defaultCategory: 'light', controllable: true },
+  { protocol: 'tapo_lan', label: 'TP-Link Tapo', defaultCategory: 'light', controllable: true },
+  { protocol: 'kasa_lan', label: 'TP-Link Kasa', defaultCategory: 'switch', controllable: true },
+  { protocol: 'yeelight', label: 'Xiaomi / Yeelight', defaultCategory: 'light', controllable: true },
   { protocol: 'shelly', label: 'Shelly Wi‑Fi', defaultCategory: 'switch', controllable: true },
   { protocol: 'tasmota', label: 'Sonoff / Tasmota', defaultCategory: 'switch', controllable: true },
-  { protocol: 'sonoff_diy', label: 'Sonoff DIY (:8081)', defaultCategory: 'switch', controllable: true },
-  { protocol: 'wled', label: 'Luz / Tira WLED', defaultCategory: 'light', controllable: true },
-  { protocol: 'hue_bridge', label: 'Puente Philips Hue', defaultCategory: 'light', controllable: true },
-  { protocol: 'tuya_lan', label: 'Tuya / Smart Life', defaultCategory: 'switch', controllable: true },
-  { protocol: 'esphome', label: 'Nodo ESPHome', defaultCategory: 'switch', controllable: true },
+  { protocol: 'sonoff_diy', label: 'Sonoff DIY', defaultCategory: 'switch', controllable: true },
+  { protocol: 'wled', label: 'Luz WLED', defaultCategory: 'light', controllable: true },
+  { protocol: 'govee_lan', label: 'Luz Govee', defaultCategory: 'light', controllable: true },
+  { protocol: 'lifx_lan', label: 'Luz LIFX', defaultCategory: 'light', controllable: true },
+  { protocol: 'samsung_tv', label: 'TV Samsung', defaultCategory: 'tv', controllable: true },
+  { protocol: 'lg_webos', label: 'TV LG WebOS', defaultCategory: 'tv', controllable: true },
+  { protocol: 'chromecast', label: 'TV Panavox / Android TV / Cast', defaultCategory: 'tv', controllable: true },
+  { protocol: 'roku', label: 'Roku TV', defaultCategory: 'tv', controllable: true },
+  { protocol: 'sony_bravia', label: 'TV Sony Bravia', defaultCategory: 'tv', controllable: true },
+  { protocol: 'upnp_tv', label: 'TV UPnP / Hisense / TCL', defaultCategory: 'tv', controllable: true },
+  { protocol: 'upnp_speaker', label: 'Parlante Wi‑Fi / Sonos', defaultCategory: 'speaker', controllable: true },
   { protocol: 'wol_pc', label: 'PC (Wake-on-LAN)', defaultCategory: 'switch', controllable: true },
-  { protocol: 'custom_http', label: 'HTTP Personalizado', defaultCategory: 'switch', controllable: true },
-  { protocol: 'lan_host', label: 'Solo monitoreo Red', defaultCategory: 'network', controllable: false },
 ];
 
-const ROOM_PRESETS = ['Living', 'Dormitorio', 'Cocina', 'Oficina', 'TV y Audio', 'Luces y Enchufes'];
+const ROOM_PRESETS = ['Living', 'Dormitorio', 'Cocina', 'Clima', 'TV y Audio', 'Luces y Enchufes'];
 
 const CATEGORY_OPTIONS: Array<{ id: DeviceCategory; label: string }> = [
   { id: 'light', label: 'Luz / Foco' },
   { id: 'switch', label: 'Enchufe / Switch' },
+  { id: 'climate', label: 'Aire Acondicionado' },
   { id: 'tv', label: 'Smart TV' },
   { id: 'speaker', label: 'Parlante' },
 ];
@@ -64,15 +68,8 @@ export const DeviceConfigModal: React.FC<DeviceConfigModalProps> = ({
 }) => {
   const [name, setName] = useState('');
   const [room, setRoom] = useState('Living');
-  const [protocol, setProtocol] = useState<DeviceProtocol>('lan_host');
-  const [category, setCategory] = useState<DeviceCategory>('switch');
-  const [mac, setMac] = useState('');
-  const [authToken, setAuthToken] = useState('');
-  const [tuyaId, setTuyaId] = useState('');
-  const [tuyaKey, setTuyaKey] = useState('');
-  const [tuyaDp, setTuyaDp] = useState('');
-  const [customOnUrl, setCustomOnUrl] = useState('');
-  const [customOffUrl, setCustomOffUrl] = useState('');
+  const [protocol, setProtocol] = useState<DeviceProtocol>('tuya_lan');
+  const [category, setCategory] = useState<DeviceCategory>('light');
 
   useEffect(() => {
     if (!device) return;
@@ -80,13 +77,6 @@ export const DeviceConfigModal: React.FC<DeviceConfigModalProps> = ({
     setRoom(device.room || 'Living');
     setProtocol(device.protocol);
     setCategory(device.category);
-    setMac(device.mac || '');
-    setAuthToken(device.authToken || '');
-    setTuyaId(device.tuyaDeviceId || '');
-    setTuyaKey(device.tuyaLocalKey || '');
-    setTuyaDp(device.tuyaDpId || '');
-    setCustomOnUrl(device.customOnUrl || (device.ip ? `http://${device.ip}/on` : ''));
-    setCustomOffUrl(device.customOffUrl || (device.ip ? `http://${device.ip}/off` : ''));
   }, [device]);
 
   if (!device) return null;
@@ -97,35 +87,14 @@ export const DeviceConfigModal: React.FC<DeviceConfigModalProps> = ({
   };
 
   const handleSave = () => {
-    const driverMeta = DRIVER_OPTIONS.find((d) => d.protocol === protocol);
-    const controllable = driverMeta ? driverMeta.controllable : protocol !== 'lan_host';
-    const hasTuyaAuth = Boolean(tuyaId.trim() && tuyaKey.trim().length === 16);
-    const hasToken = Boolean(authToken.trim());
-
-    const needsPairing =
-      protocol === 'tuya_lan'
-        ? !hasTuyaAuth
-        : protocol === 'samsung_tv' || protocol === 'lg_webos' || protocol === 'hue_bridge'
-        ? !hasToken
-        : protocol === 'wol_pc'
-        ? !mac.trim()
-        : false;
-
     onSave({
       ...device,
       name: name.trim() || device.name,
       room: room.trim() || 'Casa',
       protocol,
       category,
-      mac: mac.trim() || undefined,
-      authToken: authToken.trim() || undefined,
-      tuyaDeviceId: tuyaId.trim() || undefined,
-      tuyaLocalKey: tuyaKey.trim() || undefined,
-      tuyaDpId: tuyaDp.trim() || undefined,
-      customOnUrl: protocol === 'custom_http' ? customOnUrl.trim() : device.customOnUrl,
-      customOffUrl: protocol === 'custom_http' ? customOffUrl.trim() : device.customOffUrl,
-      controllable,
-      needsPairing,
+      controllable: true,
+      needsPairing: false,
       userCustomized: true,
     });
     onClose();
@@ -137,13 +106,8 @@ export const DeviceConfigModal: React.FC<DeviceConfigModalProps> = ({
         <View style={styles.sheet}>
           <View style={styles.header}>
             <View style={{ flex: 1 }}>
-              <Text style={styles.title}>Configurar Control Wi‑Fi</Text>
-              <Text style={styles.sub}>
-                IP: {device.ip || 'Local'}{' '}
-                {device.openPorts && device.openPorts.length > 0
-                  ? `· Puertos: ${device.openPorts.join(', ')}`
-                  : ''}
-              </Text>
+              <Text style={styles.title}>Personalizar Equipo Wi‑Fi</Text>
+              <Text style={styles.sub}>IP: {device.ip || 'Local'} · Sin llaves ni tokens</Text>
             </View>
             <Pressable onPress={onClose} style={styles.closeIcon}>
               <Ionicons name="close" size={20} color={Palette.textSecondary} />
@@ -151,14 +115,33 @@ export const DeviceConfigModal: React.FC<DeviceConfigModalProps> = ({
           </View>
 
           <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollContent}>
-            <Text style={styles.label}>Nombre para botones y comandos de voz</Text>
+            <Text style={styles.label}>Nombre del equipo (ej. Luz Dormitorio, Aire Living)</Text>
             <TextInput
               style={styles.input}
               value={name}
               onChangeText={setName}
-              placeholder="Ej: TV del Living, Luz Dormitorio"
+              placeholder="Ej: Luz Dormitorio, Aire Living, Tele"
               placeholderTextColor={Palette.textMuted}
             />
+            <Text style={styles.hint}>
+              Si usás Smart Life o Tapo vinculado a Google Home, ponle el mismo nombre para que
+              también responda directo con Gemini.
+            </Text>
+
+            <Text style={styles.label}>Tipo de equipo</Text>
+            <View style={styles.chipsWrap}>
+              {CATEGORY_OPTIONS.map((cat) => (
+                <Pressable
+                  key={cat.id}
+                  onPress={() => setCategory(cat.id)}
+                  style={[styles.chip, category === cat.id && styles.chipActive]}
+                >
+                  <Text style={[styles.chipText, category === cat.id && styles.chipTextActive]}>
+                    {cat.label}
+                  </Text>
+                </Pressable>
+              ))}
+            </View>
 
             <Text style={styles.label}>Habitación</Text>
             <View style={styles.chipsWrap}>
@@ -175,7 +158,7 @@ export const DeviceConfigModal: React.FC<DeviceConfigModalProps> = ({
 
             {device.protocol !== 'home_assistant' && device.protocol !== 'hue' && (
               <>
-                <Text style={styles.label}>Marca / Controlador Directo</Text>
+                <Text style={styles.label}>Marca / Modo de Control</Text>
                 <View style={styles.chipsWrap}>
                   {DRIVER_OPTIONS.map((opt) => {
                     const selected = protocol === opt.protocol;
@@ -193,114 +176,6 @@ export const DeviceConfigModal: React.FC<DeviceConfigModalProps> = ({
                   })}
                 </View>
               </>
-            )}
-
-            <Text style={styles.label}>Tipo de equipo</Text>
-            <View style={styles.chipsWrap}>
-              {CATEGORY_OPTIONS.map((cat) => (
-                <Pressable
-                  key={cat.id}
-                  onPress={() => setCategory(cat.id)}
-                  style={[styles.chip, category === cat.id && styles.chipActive]}
-                >
-                  <Text style={[styles.chipText, category === cat.id && styles.chipTextActive]}>
-                    {cat.label}
-                  </Text>
-                </Pressable>
-              ))}
-            </View>
-
-            <Text style={styles.label}>
-              Dirección MAC Wi‑Fi (opcional, permite encender TVs y PCs apagadas vía Wake-on-LAN)
-            </Text>
-            <TextInput
-              style={[styles.input, styles.mono]}
-              value={mac}
-              onChangeText={setMac}
-              placeholder="AA:BB:CC:DD:EE:FF"
-              placeholderTextColor={Palette.textMuted}
-              autoCapitalize="characters"
-              autoCorrect={false}
-            />
-
-            {protocol === 'sony_bravia' && (
-              <>
-                <Text style={styles.label}>Clave Precompartida (PSK) de tu TV Sony Bravia</Text>
-                <TextInput
-                  style={[styles.input, styles.mono]}
-                  value={authToken}
-                  onChangeText={setAuthToken}
-                  placeholder="Ej: 0000 (configúrala en Ajustes -> Red -> Control IP del TV)"
-                  placeholderTextColor={Palette.textMuted}
-                  autoCapitalize="none"
-                />
-              </>
-            )}
-
-            {protocol === 'tuya_lan' && (
-              <View style={styles.infoBox}>
-                <Text style={styles.infoTitle}>Control Local Tuya / Smart Life (:6668)</Text>
-                <Text style={styles.infoDesc}>
-                  Los equipos Tuya cifran su conexión Wi‑Fi con una clave de 16 caracteres (puedes
-                  obtenerla con Tuya IoT / LocalTuya). Si no la tienes, igual puedes encenderlo o
-                  apagarlo vía Google Home tocando &ldquo;Pedir a Gemini&rdquo; en su tarjeta.
-                </Text>
-                <Text style={styles.label}>Device ID Tuya</Text>
-                <TextInput
-                  style={[styles.input, styles.mono]}
-                  value={tuyaId}
-                  onChangeText={setTuyaId}
-                  placeholder="Ej: eb1234567890abcdef"
-                  placeholderTextColor={Palette.textMuted}
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                />
-                <Text style={styles.label}>Local Key (16 caracteres exactos)</Text>
-                <TextInput
-                  style={[styles.input, styles.mono]}
-                  value={tuyaKey}
-                  onChangeText={setTuyaKey}
-                  placeholder="16 caracteres de clave local"
-                  placeholderTextColor={Palette.textMuted}
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                />
-                <Text style={styles.label}>Canal DP (opcional: 1 para enchufe, 20 para foco)</Text>
-                <TextInput
-                  style={[styles.input, styles.mono]}
-                  value={tuyaDp}
-                  onChangeText={setTuyaDp}
-                  placeholder={category === 'light' ? '20' : '1'}
-                  placeholderTextColor={Palette.textMuted}
-                  keyboardType="number-pad"
-                />
-              </View>
-            )}
-
-            {protocol === 'custom_http' && (
-              <View style={styles.infoBox}>
-                <Text style={styles.infoTitle}>Peticiones HTTP Personalizadas</Text>
-                <Text style={styles.label}>URL para Encender</Text>
-                <TextInput
-                  style={[styles.input, styles.mono]}
-                  value={customOnUrl}
-                  onChangeText={setCustomOnUrl}
-                  placeholder={`http://${device.ip || '192.168.1.80'}/on`}
-                  placeholderTextColor={Palette.textMuted}
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                />
-                <Text style={styles.label}>URL para Apagar</Text>
-                <TextInput
-                  style={[styles.input, styles.mono]}
-                  value={customOffUrl}
-                  onChangeText={setCustomOffUrl}
-                  placeholder={`http://${device.ip || '192.168.1.80'}/off`}
-                  placeholderTextColor={Palette.textMuted}
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                />
-              </View>
             )}
           </ScrollView>
 
@@ -321,7 +196,7 @@ export const DeviceConfigModal: React.FC<DeviceConfigModalProps> = ({
             </Pressable>
             <Pressable onPress={handleSave} style={styles.saveBtn}>
               <Ionicons name="checkmark" size={18} color="#111315" />
-              <Text style={styles.saveText}>Guardar Control</Text>
+              <Text style={styles.saveText}>Guardar</Text>
             </Pressable>
           </View>
         </View>
@@ -340,7 +215,7 @@ const styles = StyleSheet.create({
     backgroundColor: Palette.bgElevated,
     borderTopLeftRadius: 22,
     borderTopRightRadius: 22,
-    maxHeight: '88%',
+    maxHeight: '85%',
     borderTopWidth: 1,
     borderColor: Palette.borderSubtle,
   },
@@ -359,9 +234,9 @@ const styles = StyleSheet.create({
     fontWeight: '800',
   },
   sub: {
-    color: Palette.textMuted,
+    color: Palette.emerald,
     fontSize: 11,
-    fontFamily: 'monospace',
+    fontWeight: '600',
     marginTop: 2,
   },
   closeIcon: {
@@ -385,6 +260,12 @@ const styles = StyleSheet.create({
     marginTop: 14,
     marginBottom: 6,
   },
+  hint: {
+    color: Palette.textMuted,
+    fontSize: 11,
+    lineHeight: 16,
+    marginTop: 5,
+  },
   input: {
     backgroundColor: Palette.bgInput,
     color: Palette.textPrimary,
@@ -394,10 +275,6 @@ const styles = StyleSheet.create({
     fontSize: 14,
     borderWidth: 1,
     borderColor: Palette.borderSubtle,
-  },
-  mono: {
-    fontFamily: 'monospace',
-    fontSize: 13,
   },
   chipsWrap: {
     flexDirection: 'row',
@@ -424,25 +301,6 @@ const styles = StyleSheet.create({
   chipTextActive: {
     color: Palette.amber,
     fontWeight: '700',
-  },
-  infoBox: {
-    marginTop: 14,
-    padding: 12,
-    borderRadius: 12,
-    backgroundColor: Palette.bgCard,
-    borderWidth: 1,
-    borderColor: Palette.borderSubtle,
-  },
-  infoTitle: {
-    color: Palette.amber,
-    fontSize: 13,
-    fontWeight: '700',
-  },
-  infoDesc: {
-    color: Palette.textSecondary,
-    fontSize: 11,
-    lineHeight: 16,
-    marginTop: 4,
   },
   footer: {
     flexDirection: 'row',

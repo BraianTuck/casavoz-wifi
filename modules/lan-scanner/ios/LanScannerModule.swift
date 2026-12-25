@@ -276,7 +276,31 @@ public class LanScannerModule: Module {
     }
 
     AsyncFunction("kasaCommandAsync") { (_: String, _: String) -> [String: Any] in
-      return ["ok": false, "message": "Control TCP Kasa requiere motor Android o Home Assistant en iOS."]
+      return ["ok": false, "message": "Control TCP Kasa requiere motor Android."]
+    }
+
+    AsyncFunction("wizCommandAsync") { (_: String, _: String) -> [String: Any] in
+      return ["ok": false, "message": "Control UDP WiZ disponible en Android."]
+    }
+
+    AsyncFunction("greeAcCommandAsync") { (_: String, _: String, _: String) -> [String: Any] in
+      return ["ok": false, "message": "Control UDP Aire Acondicionado disponible en Android."]
+    }
+
+    AsyncFunction("yeelightCommandAsync") { (_: String, _: String, _: String) -> [String: Any] in
+      return ["ok": false, "message": "Control TCP Yeelight disponible en Android."]
+    }
+
+    AsyncFunction("sonySimpleIpCommandAsync") { (_: String, _: String) -> [String: Any] in
+      return ["ok": false, "message": "Control TCP Sony disponible en Android."]
+    }
+
+    AsyncFunction("goveeCommandAsync") { (_: String, _: String) -> [String: Any] in
+      return ["ok": false, "message": "Control UDP Govee disponible en Android."]
+    }
+
+    AsyncFunction("lifxCommandAsync") { (_: String, _: Bool, _: Int) -> [String: Any] in
+      return ["ok": false, "message": "Control UDP LIFX disponible en Android."]
     }
 
     AsyncFunction("samsungTvCommandAsync") { (_: String, _: String, _: String) -> [String: Any] in

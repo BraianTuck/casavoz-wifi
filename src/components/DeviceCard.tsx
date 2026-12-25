@@ -10,7 +10,6 @@ import {
 import { Ionicons } from '@expo/vector-icons';
 import { DeviceCategory, DeviceCommand, SmartDevice } from '../types/devices';
 import { Palette } from '../theme/colors';
-import { sendDirectOrderToGeminiApp } from '../services/geminiAppBridge';
 
 interface DeviceCardProps {
   device: SmartDevice;
@@ -67,43 +66,36 @@ function getAccentForDevice(device: SmartDevice): { fg: string; bg: string } {
 function getSubtitle(device: SmartDevice): string {
   if (!device.online) return 'Fuera de línea';
   if (device.protocol === 'hue_bridge') {
-    return device.needsPairing
-      ? 'Puente Hue detectado · Toca Vincular'
-      : 'Puente Philips Hue vinculado';
-  }
-  if (device.needsPairing && device.pairingHint) {
-    return device.pairingHint;
+    return 'Puente Philips Hue · Toca para cargar tus luces';
   }
   if (!device.controllable && device.category !== 'sensor') {
-    const brandModel = [device.manufacturer, device.model].filter(Boolean).join(' · ');
-    return `${brandModel || 'En tu Wi‑Fi'} · Toca para configurar control`;
+    return [device.manufacturer, device.model].filter(Boolean).join(' · ') || 'Router / Red Wi‑Fi';
   }
   switch (device.category) {
     case 'light':
       return device.isOn
         ? `Encendida${device.brightness !== undefined ? ` · ${device.brightness}%` : ''}`
-        : 'Apagada';
+        : `Apagada · ${device.manufacturer || 'Wi‑Fi'}`;
     case 'switch':
-      if (device.protocol === 'wol_pc') {
-        return device.mac ? `Wake-on-LAN listo (${device.mac})` : 'PC en red · Configura MAC';
-      }
       return device.isOn
         ? `Encendido${device.powerWatts ? ` · ${device.powerWatts} W` : ''}`
-        : 'Apagado';
+        : `Apagado · ${device.manufacturer || 'Wi‑Fi'}`;
     case 'tv':
     case 'speaker':
-      if (!device.isOn) return 'Apagado / En espera';
+      if (!device.isOn) return `En espera · ${device.manufacturer || 'TV'}`;
       return [
         device.manufacturer,
-        device.appName || 'Listo para controlar',
+        device.appName || 'Activo',
         device.volume !== undefined ? `Vol ${device.volume}%` : null,
       ]
         .filter(Boolean)
         .join(' · ');
     case 'climate':
       return device.isOn
-        ? `${device.temperature ?? 23} °C (${device.hvacMode || 'cool'})`
-        : `Apagado${device.currentTemperature ? ` · Actual ${device.currentTemperature} °C` : ''}`;
+        ? `Encendido · ${device.temperature ?? 23} °C (${
+            device.hvacMode === 'heat' ? 'Calor' : device.hvacMode === 'auto' ? 'Auto' : 'Frío'
+          })`
+        : `Apagado · ${device.manufacturer || 'Aire Wi‑Fi'}`;
     case 'sensor':
       return device.sensorValue || 'En línea';
     case 'scene':
@@ -154,18 +146,6 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
       setExpanded((prev) => !prev);
       return;
     }
-    if (device.protocol === 'tuya_lan' && device.needsPairing) {
-      setExpanded(true);
-      return;
-    }
-    if (device.protocol === 'wol_pc') {
-      if (!device.mac) {
-        onEditDevice(device);
-      } else {
-        onCommand({ deviceId: device.id, command: 'wake_on_lan' });
-      }
-      return;
-    }
     if (device.category === 'scene') {
       onCommand({ deviceId: device.id, command: 'activate' });
     } else {
@@ -198,7 +178,7 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
                 color={Palette.textMuted}
               />
             </View>
-            <Text style={styles.subtitle} numberOfLines={2}>
+            <Text style={styles.subtitle} numberOfLines={1}>
               {getSubtitle(device)}
             </Text>
             <View style={styles.metaRow}>
@@ -219,7 +199,7 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
 
         {isHaHub && onUseHaHubIp && device.ip ? (
           <Pressable onPress={() => onUseHaHubIp(device.ip!)} style={styles.linkHaBtn}>
-            <Text style={styles.linkHaText}>Vincular</Text>
+            <Text style={styles.linkHaText}>Conectar</Text>
           </Pressable>
         ) : isHueBridge ? (
           <Pressable
@@ -230,7 +210,7 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
             {busy ? (
               <ActivityIndicator size="small" color={Palette.amber} />
             ) : (
-              <Text style={[styles.linkHaText, { color: Palette.amber }]}>Vincular Hue</Text>
+              <Text style={[styles.linkHaText, { color: Palette.amber }]}>Cargar Luces</Text>
             )}
           </Pressable>
         ) : device.controllable && device.category !== 'sensor' ? (
@@ -260,117 +240,58 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
               ) : (
                 <Ionicons
                   name="power"
-                  size={19}
+                  size={20}
                   color={device.isOn ? '#111315' : Palette.textPrimary}
                 />
               )}
             </Pressable>
           </View>
         ) : (
-          <Pressable
-            onPress={() => setExpanded((prev) => !prev)}
-            style={styles.configurePill}
-          >
-            <Ionicons name="options-outline" size={14} color={Palette.amber} />
-            <Text style={styles.configurePillText}>Control</Text>
-          </Pressable>
+          <View style={styles.routerBadge}>
+            <Text style={styles.routerBadgeText}>Router</Text>
+          </View>
         )}
       </View>
 
+      {/* Direct Quick Prender / Apagar Strip right on controllable cards! */}
+      {device.controllable &&
+        device.category !== 'scene' &&
+        device.category !== 'sensor' &&
+        !isHueBridge && (
+          <View style={styles.quickActionStrip}>
+            <Pressable
+              disabled={busy}
+              onPress={() => onCommand({ deviceId: device.id, command: 'turn_on' })}
+              style={({ pressed }) => [styles.quickOnBtn, pressed && { opacity: 0.8 }]}
+            >
+              <Ionicons name="power" size={14} color="#111315" />
+              <Text style={styles.quickOnText}>Prender</Text>
+            </Pressable>
+
+            <Pressable
+              disabled={busy}
+              onPress={() => onCommand({ deviceId: device.id, command: 'turn_off' })}
+              style={({ pressed }) => [styles.quickOffBtn, pressed && { opacity: 0.8 }]}
+            >
+              <Ionicons name="power-outline" size={14} color={Palette.textPrimary} />
+              <Text style={styles.quickOffText}>Apagar</Text>
+            </Pressable>
+
+            <Pressable
+              onPress={() => setExpanded((prev) => !prev)}
+              style={styles.moreControlsBtn}
+            >
+              <Ionicons
+                name={expanded ? 'chevron-up' : 'options-outline'}
+                size={15}
+                color={Palette.amber}
+              />
+            </Pressable>
+          </View>
+        )}
+
       {expanded && (
         <View style={styles.controlsDrawer}>
-          {/* Pairing / First-time Authorization Helper */}
-          {device.needsPairing && (
-            <View style={styles.pairingBox}>
-              <View style={styles.pairingHeader}>
-                <Ionicons name="link-outline" size={16} color={Palette.amber} />
-                <Text style={styles.pairingTitle}>
-                  {device.protocol === 'samsung_tv' || device.protocol === 'lg_webos'
-                    ? 'Vinculación con tu Smart TV (solo la primera vez)'
-                    : device.protocol === 'hue_bridge'
-                    ? 'Vinculación con Puente Philips Hue'
-                    : 'Configuración de control directo'}
-                </Text>
-              </View>
-              <Text style={styles.pairingDesc}>
-                {device.protocol === 'samsung_tv'
-                  ? 'Con la TV encendida, toca "Vincular con TV" y selecciona "Permitir" en el cartel que aparecerá arriba en tu televisor Samsung.'
-                  : device.protocol === 'lg_webos'
-                  ? 'Con la TV encendida, toca "Vincular con TV" y presiona "Aceptar" en tu televisor LG.'
-                  : device.protocol === 'hue_bridge'
-                  ? 'Presiona el botón redondo de tu puente Philips Hue y luego toca "Vincular Hue" para importar todas tus luces.'
-                  : device.protocol === 'tuya_lan'
-                  ? 'Puedes ingresar su Local Key Tuya para control Wi‑Fi sin internet, o usar los botones de abajo para prenderlo/apagarlo directo con tu app de Gemini / Google Home.'
-                  : device.pairingHint || 'Configura este dispositivo para habilitar el control completo.'}
-              </Text>
-
-              <View style={[styles.pillRow, { marginTop: 8 }]}>
-                {(device.protocol === 'samsung_tv' ||
-                  device.protocol === 'lg_webos' ||
-                  device.protocol === 'hue_bridge') && (
-                  <Pressable
-                    disabled={busy}
-                    onPress={() => onCommand({ deviceId: device.id, command: 'pair' })}
-                    style={styles.primaryActionBtn}
-                  >
-                    <Ionicons name="tv-outline" size={15} color="#111315" />
-                    <Text style={styles.primaryActionText}>
-                      {device.protocol === 'hue_bridge' ? 'Vincular Hue' : 'Vincular con TV'}
-                    </Text>
-                  </Pressable>
-                )}
-
-                {(device.protocol === 'tuya_lan' ||
-                  device.protocol === 'sony_bravia' ||
-                  device.protocol === 'wol_pc') && (
-                  <Pressable
-                    onPress={() => onEditDevice(device)}
-                    style={styles.primaryActionBtn}
-                  >
-                    <Ionicons name="key-outline" size={15} color="#111315" />
-                    <Text style={styles.primaryActionText}>
-                      {device.protocol === 'wol_pc' ? 'Ingresar MAC' : 'Configurar Clave'}
-                    </Text>
-                  </Pressable>
-                )}
-              </View>
-            </View>
-          )}
-
-          {/* Explicit Prender / Apagar Buttons for all controllable switches, lights, TVs, speakers */}
-          {device.controllable &&
-            device.category !== 'scene' &&
-            device.category !== 'sensor' &&
-            !isHueBridge && (
-              <View style={styles.explicitPowerRow}>
-                <Pressable
-                  disabled={busy}
-                  onPress={() => onCommand({ deviceId: device.id, command: 'turn_on' })}
-                  style={({ pressed }) => [
-                    styles.onBtn,
-                    pressed && { opacity: 0.82 },
-                  ]}
-                >
-                  <Ionicons name="power" size={16} color="#111315" />
-                  <Text style={styles.onBtnText}>Prender</Text>
-                </Pressable>
-
-                {device.protocol !== 'wol_pc' && (
-                  <Pressable
-                    disabled={busy}
-                    onPress={() => onCommand({ deviceId: device.id, command: 'turn_off' })}
-                    style={({ pressed }) => [
-                      styles.offBtn,
-                      pressed && { opacity: 0.82 },
-                    ]}
-                  >
-                    <Ionicons name="power-outline" size={16} color={Palette.textPrimary} />
-                    <Text style={styles.offBtnText}>Apagar</Text>
-                  </Pressable>
-                )}
-              </View>
-            )}
-
           {/* LIGHT CONTROLS: Brightness & RGB Colors */}
           {device.controllable && device.category === 'light' && !isHueBridge && (
             <View style={styles.subSection}>
@@ -430,6 +351,72 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
                   </View>
                 </>
               )}
+            </View>
+          )}
+
+          {/* AIR CONDITIONER / CLIMATE CONTROLS */}
+          {device.controllable && device.category === 'climate' && (
+            <View style={styles.subSection}>
+              <Text style={styles.drawerLabel}>Temperatura y Modo del Aire</Text>
+              <View style={styles.climateRow}>
+                <Pressable
+                  onPress={() =>
+                    onCommand({
+                      deviceId: device.id,
+                      command: 'set_temperature',
+                      numericValue: Math.max(16, (device.temperature ?? 23) - 1),
+                    })
+                  }
+                  style={styles.tempStepBtn}
+                >
+                  <Ionicons name="remove" size={18} color={Palette.textPrimary} />
+                </Pressable>
+                <Text style={styles.tempDisplay}>{device.temperature ?? 23} °C</Text>
+                <Pressable
+                  onPress={() =>
+                    onCommand({
+                      deviceId: device.id,
+                      command: 'set_temperature',
+                      numericValue: Math.min(30, (device.temperature ?? 23) + 1),
+                    })
+                  }
+                  style={styles.tempStepBtn}
+                >
+                  <Ionicons name="add" size={18} color={Palette.textPrimary} />
+                </Pressable>
+              </View>
+              <View style={[styles.pillRow, { marginTop: 10 }]}>
+                {[
+                  { id: 'cool', label: 'Frío' },
+                  { id: 'heat', label: 'Calor' },
+                  { id: 'auto', label: 'Auto' },
+                  { id: 'fan_only', label: 'Ventilador' },
+                ].map((m) => (
+                  <Pressable
+                    key={m.id}
+                    onPress={() =>
+                      onCommand({
+                        deviceId: device.id,
+                        command: 'set_hvac_mode',
+                        textValue: m.id,
+                      })
+                    }
+                    style={[
+                      styles.smallPill,
+                      device.hvacMode === m.id && styles.smallPillSelected,
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.smallPillText,
+                        device.hvacMode === m.id && styles.smallPillTextSelected,
+                      ]}
+                    >
+                      {m.label}
+                    </Text>
+                  </Pressable>
+                ))}
+              </View>
             </View>
           )}
 
@@ -584,118 +571,13 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
               </View>
             )}
 
-          {/* CLIMATE CONTROLS */}
-          {device.controllable && device.category === 'climate' && (
-            <View style={styles.subSection}>
-              <View style={styles.climateRow}>
-                <Pressable
-                  onPress={() =>
-                    onCommand({
-                      deviceId: device.id,
-                      command: 'set_temperature',
-                      numericValue: Math.max(16, (device.temperature ?? 23) - 1),
-                    })
-                  }
-                  style={styles.tempStepBtn}
-                >
-                  <Ionicons name="remove" size={18} color={Palette.textPrimary} />
-                </Pressable>
-                <Text style={styles.tempDisplay}>{device.temperature ?? 23} °C</Text>
-                <Pressable
-                  onPress={() =>
-                    onCommand({
-                      deviceId: device.id,
-                      command: 'set_temperature',
-                      numericValue: Math.min(30, (device.temperature ?? 23) + 1),
-                    })
-                  }
-                  style={styles.tempStepBtn}
-                >
-                  <Ionicons name="add" size={18} color={Palette.textPrimary} />
-                </Pressable>
-              </View>
-              <View style={[styles.pillRow, { marginTop: 10 }]}>
-                {[
-                  { id: 'cool', label: 'Frío' },
-                  { id: 'heat', label: 'Calor' },
-                  { id: 'auto', label: 'Auto' },
-                  { id: 'off', label: 'Apagar' },
-                ].map((m) => (
-                  <Pressable
-                    key={m.id}
-                    onPress={() =>
-                      onCommand({
-                        deviceId: device.id,
-                        command: 'set_hvac_mode',
-                        textValue: m.id,
-                      })
-                    }
-                    style={[
-                      styles.smallPill,
-                      device.hvacMode === m.id && styles.smallPillSelected,
-                    ]}
-                  >
-                    <Text
-                      style={[
-                        styles.smallPillText,
-                        device.hvacMode === m.id && styles.smallPillTextSelected,
-                      ]}
-                    >
-                      {m.label}
-                    </Text>
-                  </Pressable>
-                ))}
-              </View>
-            </View>
-          )}
-
-          {/* Unclassified / Cloud-locked device helper + Gemini Google Home actions */}
-          {(!device.controllable ||
-            device.protocol === 'tuya_lan' ||
-            device.protocol === 'tapo_lan') && (
-            <View style={styles.subSection}>
-              <Text style={styles.drawerLabel}>
-                {!device.controllable
-                  ? 'Activar control para este equipo'
-                  : 'Opciones adicionales (Google Home / Gemini)'}
-              </Text>
-              <View style={styles.pillRow}>
-                {!device.controllable && (
-                  <Pressable
-                    onPress={() => onEditDevice(device)}
-                    style={styles.primaryActionBtn}
-                  >
-                    <Ionicons name="construct-outline" size={14} color="#111315" />
-                    <Text style={styles.primaryActionText}>Elegir Marca / Tipo</Text>
-                  </Pressable>
-                )}
-                <Pressable
-                  onPress={() =>
-                    sendDirectOrderToGeminiApp(`@Google Home Enciende ${device.name}`)
-                  }
-                  style={styles.geminiActionPill}
-                >
-                  <Ionicons name="sparkles" size={13} color={Palette.sky} />
-                  <Text style={styles.geminiActionText}>Prender con Gemini</Text>
-                </Pressable>
-                <Pressable
-                  onPress={() =>
-                    sendDirectOrderToGeminiApp(`@Google Home Apaga ${device.name}`)
-                  }
-                  style={styles.geminiActionPill}
-                >
-                  <Ionicons name="sparkles-outline" size={13} color={Palette.sky} />
-                  <Text style={styles.geminiActionText}>Apagar con Gemini</Text>
-                </Pressable>
-              </View>
-            </View>
-          )}
-
-          {/* Footer Utilities: Edit Name/Brand, Wake-on-LAN, Open Web UI */}
+          {/* Footer Utilities: Rename / Change Type, Wake-on-LAN, Web Admin */}
           <View style={styles.utilityRow}>
             <Pressable onPress={() => onEditDevice(device)} style={styles.utilityBtn}>
-              <Ionicons name="create-outline" size={15} color={Palette.textSecondary} />
-              <Text style={styles.utilityText}>Editar / Marca</Text>
+              <Ionicons name="create-outline" size={15} color={Palette.amber} />
+              <Text style={[styles.utilityText, { color: Palette.amber }]}>
+                Cambiar nombre o tipo
+              </Text>
             </Pressable>
 
             {device.mac && (
@@ -773,7 +655,6 @@ const styles = StyleSheet.create({
     color: Palette.textSecondary,
     fontSize: 12,
     marginTop: 2,
-    lineHeight: 16,
   },
   metaRow: {
     flexDirection: 'row',
@@ -801,7 +682,6 @@ const styles = StyleSheet.create({
   rightActions: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
   },
   powerBtn: {
     width: 44,
@@ -845,102 +725,74 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '700',
   },
-  configurePill: {
+  routerBadge: {
+    backgroundColor: Palette.bgInput,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 8,
+  },
+  routerBadgeText: {
+    color: Palette.textMuted,
+    fontSize: 11,
+    fontWeight: '600',
+  },
+  quickActionStrip: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: Palette.amberSoft,
-    paddingHorizontal: 11,
-    paddingVertical: 7,
-    borderRadius: 10,
-    borderWidth: 1,
-    borderColor: Palette.amber,
-    gap: 5,
-  },
-  configurePillText: {
-    color: Palette.amber,
-    fontSize: 12,
-    fontWeight: '700',
-  },
-  controlsDrawer: {
-    marginTop: 12,
-    paddingTop: 12,
+    marginTop: 11,
+    paddingTop: 10,
     borderTopWidth: 1,
     borderTopColor: Palette.borderSubtle,
-    gap: 12,
+    gap: 8,
   },
-  pairingBox: {
-    backgroundColor: Palette.bgInput,
-    padding: 11,
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: Palette.amber,
-  },
-  pairingHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-  },
-  pairingTitle: {
-    color: Palette.amber,
-    fontSize: 12,
-    fontWeight: '700',
-    flex: 1,
-  },
-  pairingDesc: {
-    color: Palette.textSecondary,
-    fontSize: 12,
-    lineHeight: 17,
-    marginTop: 4,
-  },
-  primaryActionBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: Palette.amber,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    borderRadius: 9,
-    gap: 6,
-  },
-  primaryActionText: {
-    color: '#111315',
-    fontSize: 12,
-    fontWeight: '800',
-  },
-  explicitPowerRow: {
-    flexDirection: 'row',
-    gap: 10,
-  },
-  onBtn: {
+  quickOnBtn: {
     flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     backgroundColor: Palette.emerald,
-    paddingVertical: 10,
-    borderRadius: 10,
-    gap: 6,
+    paddingVertical: 8,
+    borderRadius: 9,
+    gap: 5,
   },
-  onBtnText: {
+  quickOnText: {
     color: '#111315',
-    fontSize: 13,
+    fontSize: 12,
     fontWeight: '800',
   },
-  offBtn: {
+  quickOffBtn: {
     flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     backgroundColor: Palette.bgInput,
-    paddingVertical: 10,
-    borderRadius: 10,
+    paddingVertical: 8,
+    borderRadius: 9,
     borderWidth: 1,
     borderColor: Palette.borderSubtle,
-    gap: 6,
+    gap: 5,
   },
-  offBtnText: {
+  quickOffText: {
     color: Palette.textPrimary,
-    fontSize: 13,
+    fontSize: 12,
     fontWeight: '700',
+  },
+  moreControlsBtn: {
+    width: 36,
+    height: 34,
+    borderRadius: 9,
+    backgroundColor: Palette.amberSoft,
+    borderWidth: 1,
+    borderColor: Palette.amber,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  controlsDrawer: {
+    marginTop: 10,
+    paddingTop: 10,
+    borderTopWidth: 1,
+    borderTopColor: Palette.borderSubtle,
+    gap: 12,
   },
   subSection: {
     gap: 4,
@@ -1079,22 +931,6 @@ const styles = StyleSheet.create({
   tempDisplay: {
     color: Palette.textPrimary,
     fontSize: 22,
-    fontWeight: '700',
-  },
-  geminiActionPill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: Palette.skySoft,
-    paddingHorizontal: 11,
-    paddingVertical: 8,
-    borderRadius: 9,
-    borderWidth: 1,
-    borderColor: Palette.sky,
-    gap: 5,
-  },
-  geminiActionText: {
-    color: Palette.sky,
-    fontSize: 12,
     fontWeight: '700',
   },
   utilityRow: {

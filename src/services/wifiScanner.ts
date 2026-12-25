@@ -138,15 +138,174 @@ function normalizeMac(raw?: string | null): string | undefined {
   return hex.match(/.{1,2}/g)?.join(':');
 }
 
+function safeJsonParse(raw?: string): any {
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
 async function classifyNativeLanHost(host: NativeLanHost): Promise<SmartDevice> {
   const ip = host.ip;
   const ports = new Set<number>(host.openPorts || []);
   const mdns = (host.mdnsServices || []).map((s) => s.toLowerCase());
+  const hint = (host.protoHint || '').toLowerCase();
+  const metaObj = safeJsonParse(host.protoMeta);
   const ssdpLower = `${host.ssdpServer || ''} ${host.ssdpLocation || ''}`.toLowerCase();
   const hostLabel = host.mdnsName || host.hostname || '';
   const baseMac = normalizeMac(host.mac);
 
-  // Pre-fetch UPnP XML if SSDP location was reported (gives friendly names & DLNA control URLs for TVs/Speakers/Hue)
+  // 0a. Philips WiZ Smart Bulb / Plug (UDP :38899 — 100% Direct Zero-Key!)
+  if (hint === 'wiz' || mdns.some((s) => s.includes('wiz'))) {
+    const pilot = metaObj?.result || {};
+    const isPlug = String(pilot.moduleName || '').toLowerCase().includes('plug') ||
+      String(pilot.moduleName || '').toLowerCase().includes('socket');
+    return {
+      id: `wiz:${ip}`,
+      name: hostLabel || `Luz WiZ (${ip})`,
+      room: 'Luces y Enchufes',
+      category: isPlug ? 'switch' : 'light',
+      protocol: 'wiz_lan',
+      ip,
+      port: 38899,
+      mac: normalizeMac(pilot.mac) || baseMac,
+      openPorts: Array.from(ports),
+      hostname: host.hostname,
+      discoverySource: 'WiZ Wi‑Fi Directo',
+      manufacturer: 'Philips WiZ',
+      model: isPlug ? 'Enchufe WiZ' : 'Foco Smart WiZ',
+      online: true,
+      isOn: pilot.state !== undefined ? Boolean(pilot.state) : true,
+      brightness: typeof pilot.dimming === 'number' ? pilot.dimming : 85,
+      latencyMs: host.latencyMs,
+      controllable: true,
+    };
+  }
+
+  // 0b. Panavox / Gree / EWPE Smart Air Conditioner (UDP :7000 — Auto-bound, 100% Zero-Key!)
+  if (hint === 'gree_ac') {
+    const acName = metaObj?.name || hostLabel || `Aire Acondicionado (${ip})`;
+    const brand = metaObj?.brand ? String(metaObj.brand).toUpperCase() : 'Panavox / Gree';
+    return {
+      id: `gree_ac:${ip}`,
+      name: acName,
+      room: 'Clima',
+      category: 'climate',
+      protocol: 'gree_ac',
+      ip,
+      port: 7000,
+      mac: normalizeMac(metaObj?.mac || metaObj?.cid) || baseMac,
+      openPorts: Array.from(ports),
+      hostname: host.hostname,
+      discoverySource: 'Aire Wi‑Fi Directo',
+      manufacturer: brand === 'GREE' ? 'Panavox / Gree' : brand,
+      model: metaObj?.model || 'Split Inverter Wi‑Fi',
+      online: true,
+      isOn: false,
+      temperature: 23,
+      hvacMode: 'cool',
+      latencyMs: host.latencyMs,
+      controllable: true,
+    };
+  }
+
+  // 0c. Midea / Panavox-Midea / Carrier / NetHome Air Conditioner (UDP/TCP :6444)
+  if (hint === 'midea_ac' || ports.has(6444)) {
+    return {
+      id: `midea_ac:${ip}`,
+      name: hostLabel || `Aire Acondicionado (${ip})`,
+      room: 'Clima',
+      category: 'climate',
+      protocol: 'midea_ac',
+      ip,
+      port: 6444,
+      mac: baseMac,
+      openPorts: Array.from(ports),
+      hostname: host.hostname,
+      discoverySource: 'Aire Wi‑Fi :6444',
+      manufacturer: 'Panavox / Midea',
+      model: 'Aire Acondicionado Wi‑Fi',
+      online: true,
+      isOn: false,
+      temperature: 23,
+      hvacMode: 'cool',
+      latencyMs: host.latencyMs,
+      controllable: true,
+    };
+  }
+
+  // 0d. Xiaomi / Yeelight Wi-Fi Bulb (:55443 / SSDP :1982 — Zero-Key!)
+  if (hint === 'yeelight' || ports.has(55443)) {
+    return {
+      id: `yeelight:${ip}`,
+      name: metaObj?.name || hostLabel || `Luz Xiaomi / Yeelight (${ip})`,
+      room: 'Luces y Enchufes',
+      category: 'light',
+      protocol: 'yeelight',
+      ip,
+      port: 55443,
+      mac: baseMac,
+      openPorts: Array.from(ports),
+      hostname: host.hostname,
+      discoverySource: 'Yeelight Wi‑Fi Directo',
+      manufacturer: 'Xiaomi / Yeelight',
+      model: metaObj?.model || 'Smart LED Wi‑Fi',
+      online: true,
+      isOn: metaObj?.power ? metaObj.power === 'on' : true,
+      brightness: metaObj?.bright ? Number(metaObj.bright) : 80,
+      latencyMs: host.latencyMs,
+      controllable: true,
+    };
+  }
+
+  // 0e. Govee (:4002/:4003) & LIFX (:56700) Smart Lights (Zero-Key!)
+  if (hint === 'govee') {
+    return {
+      id: `govee:${ip}`,
+      name: hostLabel || `Luz Govee (${ip})`,
+      room: 'Luces y Enchufes',
+      category: 'light',
+      protocol: 'govee_lan',
+      ip,
+      port: 4003,
+      mac: baseMac,
+      openPorts: Array.from(ports),
+      hostname: host.hostname,
+      discoverySource: 'Govee Wi‑Fi Directo',
+      manufacturer: 'Govee',
+      model: metaObj?.msg?.data?.sku || 'Smart LED Wi‑Fi',
+      online: true,
+      isOn: true,
+      latencyMs: host.latencyMs,
+      controllable: true,
+    };
+  }
+
+  if (hint === 'lifx') {
+    return {
+      id: `lifx:${ip}`,
+      name: hostLabel || `Luz LIFX (${ip})`,
+      room: 'Luces y Enchufes',
+      category: 'light',
+      protocol: 'lifx_lan',
+      ip,
+      port: 56700,
+      mac: baseMac,
+      openPorts: Array.from(ports),
+      hostname: host.hostname,
+      discoverySource: 'LIFX Wi‑Fi Directo',
+      manufacturer: 'LIFX',
+      model: 'Smart Bulb Wi‑Fi',
+      online: true,
+      isOn: true,
+      latencyMs: host.latencyMs,
+      controllable: true,
+    };
+  }
+
+  // Pre-fetch UPnP XML if SSDP location was reported
   let ssdpXml = '';
   let upnpUrls: { renderingUrl?: string; avTransportUrl?: string } = {};
   if (host.ssdpLocation) {
@@ -209,7 +368,7 @@ async function classifyNativeLanHost(host: NativeLanHost): Promise<SmartDevice> 
     }
   }
 
-  // 2. Samsung Smart TV (Tizen :8001 / :8002 or SSDP Samsung)
+  // 2. Samsung Smart TV (:8001 / :8002 or SSDP Samsung)
   if (
     ports.has(8001) ||
     ports.has(8002) ||
@@ -249,13 +408,11 @@ async function classifyNativeLanHost(host: NativeLanHost): Promise<SmartDevice> 
       mac: tvMac,
       openPorts: Array.from(ports),
       hostname: host.hostname,
-      discoverySource: 'Samsung Smart TV Wi‑Fi',
+      discoverySource: 'Samsung Smart TV',
       manufacturer: 'Samsung',
       model: tvModel,
       online: true,
       isOn: tvOn,
-      needsPairing: true,
-      pairingHint: 'Al primer comando, acepta "Permitir" en la pantalla del TV',
       upnpRenderingUrl: upnpUrls.renderingUrl,
       upnpAvTransportUrl: upnpUrls.avTransportUrl,
       sources: ['YouTube', 'Netflix', 'Disney+', 'Prime', 'Spotify'],
@@ -273,7 +430,7 @@ async function classifyNativeLanHost(host: NativeLanHost): Promise<SmartDevice> 
   ) {
     return {
       id: `lg_webos:${ip}`,
-      name: ssdpFriendly || hostLabel || `LG WebOS TV (${ip})`,
+      name: ssdpFriendly || hostLabel || `LG Smart TV (${ip})`,
       room: 'TV y Audio',
       category: 'tv',
       protocol: 'lg_webos',
@@ -287,8 +444,6 @@ async function classifyNativeLanHost(host: NativeLanHost): Promise<SmartDevice> 
       model: ssdpModel || 'LG WebOS Smart TV',
       online: true,
       isOn: true,
-      needsPairing: true,
-      pairingHint: 'Al primer comando, acepta la vinculación en la pantalla de tu TV LG',
       upnpRenderingUrl: upnpUrls.renderingUrl,
       upnpAvTransportUrl: upnpUrls.avTransportUrl,
       sources: ['YouTube', 'Netflix', 'Disney+', 'Prime', 'Spotify'],
@@ -297,54 +452,52 @@ async function classifyNativeLanHost(host: NativeLanHost): Promise<SmartDevice> 
     };
   }
 
-  // 4. TP-Link Kasa Smart Plug / Bulb (:9999 TCP local XOR)
-  if (ports.has(9999)) {
-    if (LanScannerModule) {
+  // 4. TP-Link Kasa Smart Plug / Bulb (:9999 TCP or UDP)
+  if (hint === 'kasa' || ports.has(9999)) {
+    let sys = metaObj?.system?.get_sysinfo || null;
+    if (!sys && LanScannerModule) {
       try {
         const kasaRes = await LanScannerModule.kasaCommandAsync(
           ip,
           '{"system":{"get_sysinfo":{}}}'
         );
         if (kasaRes.ok && kasaRes.response) {
-          const parsed = JSON.parse(kasaRes.response);
-          const sys = parsed?.system?.get_sysinfo;
-          if (sys) {
-            const isBulb =
-              String(sys.mic_type || sys.type || '').toUpperCase().includes('SMARTBULB') ||
-              Boolean(sys.light_state);
-            const isOn = isBulb
-              ? Boolean(sys.light_state?.on_off)
-              : Boolean(sys.relay_state);
-            return {
-              id: `kasa:${ip}`,
-              name: sys.alias || hostLabel || `TP-Link Kasa (${ip})`,
-              room: 'Luces y Enchufes',
-              category: isBulb ? 'light' : 'switch',
-              protocol: 'kasa_lan',
-              ip,
-              port: 9999,
-              mac: normalizeMac(sys.mac || sys.mic_mac) || baseMac,
-              openPorts: Array.from(ports),
-              hostname: host.hostname,
-              discoverySource: 'TP-Link Kasa Local',
-              manufacturer: 'TP-Link',
-              model: sys.model || 'Kasa Smart Wi‑Fi',
-              online: true,
-              isOn,
-              brightness: sys.light_state?.brightness,
-              latencyMs: host.latencyMs,
-              controllable: true,
-            };
-          }
+          sys = safeJsonParse(kasaRes.response)?.system?.get_sysinfo;
         }
       } catch {
-        // fall through to generic Kasa entry
+        // ignore
       }
+    }
+    if (sys) {
+      const isBulb =
+        String(sys.mic_type || sys.type || '').toUpperCase().includes('SMARTBULB') ||
+        Boolean(sys.light_state);
+      const isOn = isBulb ? Boolean(sys.light_state?.on_off) : Boolean(sys.relay_state);
+      return {
+        id: `kasa:${ip}`,
+        name: sys.alias || hostLabel || `TP-Link Kasa (${ip})`,
+        room: 'Luces y Enchufes',
+        category: isBulb ? 'light' : 'switch',
+        protocol: 'kasa_lan',
+        ip,
+        port: 9999,
+        mac: normalizeMac(sys.mac || sys.mic_mac) || baseMac,
+        openPorts: Array.from(ports),
+        hostname: host.hostname,
+        discoverySource: 'TP-Link Wi‑Fi Directo',
+        manufacturer: 'TP-Link',
+        model: sys.model || 'Kasa Smart Wi‑Fi',
+        online: true,
+        isOn,
+        brightness: sys.light_state?.brightness,
+        latencyMs: host.latencyMs,
+        controllable: true,
+      };
     }
 
     return {
       id: `kasa:${ip}`,
-      name: hostLabel || `TP-Link Kasa (${ip})`,
+      name: hostLabel || `TP-Link Smart (${ip})`,
       room: 'Luces y Enchufes',
       category: 'switch',
       protocol: 'kasa_lan',
@@ -353,9 +506,9 @@ async function classifyNativeLanHost(host: NativeLanHost): Promise<SmartDevice> 
       mac: baseMac,
       openPorts: Array.from(ports),
       hostname: host.hostname,
-      discoverySource: 'TCP Kasa :9999',
+      discoverySource: 'TP-Link :9999',
       manufacturer: 'TP-Link',
-      model: 'Kasa Smart Wi‑Fi',
+      model: 'Smart Wi‑Fi',
       online: true,
       isOn: false,
       latencyMs: host.latencyMs,
@@ -365,75 +518,73 @@ async function classifyNativeLanHost(host: NativeLanHost): Promise<SmartDevice> 
 
   // 5. Sonoff eWeLink DIY Mode (:8081)
   if (ports.has(8081)) {
-    const diyRes = await fetchWithTimeout(`http://${ip}:8081/zeroconf/info`, 700, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ deviceid: '', data: {} }),
-    });
-    if (diyRes && diyRes.response.ok) {
-      try {
-        const info = await diyRes.response.json();
-        const isOn = info?.data?.switch === 'on';
-        return {
-          id: `sonoff_diy:${ip}`,
-          name: hostLabel || `Sonoff Wi‑Fi (${ip})`,
-          room: 'Luces y Enchufes',
-          category: 'switch',
-          protocol: 'sonoff_diy',
-          ip,
-          port: 8081,
-          mac: baseMac,
-          openPorts: Array.from(ports),
-          hostname: host.hostname,
-          discoverySource: 'Sonoff DIY :8081',
-          manufacturer: 'Sonoff',
-          model: 'Interruptor Wi‑Fi DIY',
-          online: true,
-          isOn,
-          latencyMs: host.latencyMs,
-          controllable: true,
-        };
-      } catch {
-        // fall through
-      }
-    }
+    return {
+      id: `sonoff_diy:${ip}`,
+      name: hostLabel || `Sonoff Wi‑Fi (${ip})`,
+      room: 'Luces y Enchufes',
+      category: 'switch',
+      protocol: 'sonoff_diy',
+      ip,
+      port: 8081,
+      mac: baseMac,
+      openPorts: Array.from(ports),
+      hostname: host.hostname,
+      discoverySource: 'Sonoff Wi‑Fi',
+      manufacturer: 'Sonoff',
+      model: 'Smart Switch Wi‑Fi',
+      online: true,
+      isOn: false,
+      latencyMs: host.latencyMs,
+      controllable: true,
+    };
   }
 
-  // 6. Port 80 Smart Home Probes: Shelly (Gen2/3 & Gen1), WLED, Tasmota, Philips Hue Bridge, Sony Bravia
-  const isLikelyRouter = ports.has(53) && (ip.endsWith('.1') || ip.endsWith('.254'));
+  // 6. Port 80 Smart Home Probes: Shelly, WLED, Tasmota, Philips Hue, Sony Bravia
+  const isLikelyRouter = (ports.has(53) || ip.endsWith('.1') || ip.endsWith('.254')) &&
+    (ip.endsWith('.1') || ip.endsWith('.254'));
+
   if (
     !isLikelyRouter &&
     (ports.has(80) ||
-      mdns.some(
-        (s) => s.includes('shelly') || s.includes('wled') || s.includes('hue')
-      ))
+      ports.has(20060) ||
+      mdns.some((s) => s.includes('shelly') || s.includes('wled') || s.includes('hue')))
   ) {
     const [shellyG2, shellyG1, wledRes, tasmotaRes, hueCfgRes, sonyRes] = await Promise.all([
-      fetchWithTimeout(`http://${ip}/rpc/Shelly.GetDeviceInfo`, 700),
-      fetchWithTimeout(`http://${ip}/shelly`, 700),
-      fetchWithTimeout(`http://${ip}/json/info`, 700),
-      fetchWithTimeout(`http://${ip}/cm?cmnd=Status%200`, 750),
+      ports.has(80) || mdns.some((s) => s.includes('shelly'))
+        ? fetchWithTimeout(`http://${ip}/rpc/Shelly.GetDeviceInfo`, 700)
+        : Promise.resolve(null),
+      ports.has(80) || mdns.some((s) => s.includes('shelly'))
+        ? fetchWithTimeout(`http://${ip}/shelly`, 700)
+        : Promise.resolve(null),
+      ports.has(80) || mdns.some((s) => s.includes('wled'))
+        ? fetchWithTimeout(`http://${ip}/json/info`, 700)
+        : Promise.resolve(null),
+      ports.has(80)
+        ? fetchWithTimeout(`http://${ip}/cm?cmnd=Status%200`, 750)
+        : Promise.resolve(null),
       mdns.some((s) => s.includes('hue')) || ssdpCombined.includes('hue') || ssdpCombined.includes('ipbridge')
         ? fetchWithTimeout(`http://${ip}/api/config`, 750)
         : Promise.resolve(null),
-      fetchWithTimeout(`http://${ip}/sony/system`, 700, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          method: 'getPowerStatus',
-          id: 50,
-          params: [],
-          version: '1.0',
-        }),
-      }),
+      ports.has(80) || ports.has(20060)
+        ? fetchWithTimeout(`http://${ip}/sony/system`, 700, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              method: 'getPowerStatus',
+              id: 50,
+              params: [],
+              version: '1.0',
+            }),
+          })
+        : Promise.resolve(null),
     ]);
 
-    // 6a. Shelly Gen2 / Gen3
     if (shellyG2 && shellyG2.response.ok) {
       try {
         const info = await shellyG2.response.json();
         if (info && (info.app || info.model || info.id)) {
-          const isLight = String(info.app || info.model || '').toLowerCase().includes('light') ||
+          const isLight =
+            String(info.app || info.model || '').toLowerCase().includes('light') ||
             String(info.app || '').toLowerCase().includes('dimmer') ||
             String(info.app || '').toLowerCase().includes('bulb');
           const st = await fetchWithTimeout(
@@ -468,12 +619,12 @@ async function classifyNativeLanHost(host: NativeLanHost): Promise<SmartDevice> 
       }
     }
 
-    // 6b. Shelly Gen1
     if (shellyG1 && shellyG1.response.ok) {
       try {
         const info = await shellyG1.response.json();
         if (info && info.type && info.mac) {
-          const isLight = String(info.type).toLowerCase().includes('bulb') ||
+          const isLight =
+            String(info.type).toLowerCase().includes('bulb') ||
             String(info.type).toLowerCase().includes('duo') ||
             String(info.type).toLowerCase().includes('dimmer') ||
             String(info.type).toLowerCase().includes('rgbw');
@@ -488,7 +639,7 @@ async function classifyNativeLanHost(host: NativeLanHost): Promise<SmartDevice> 
             mac: normalizeMac(info.mac) || baseMac,
             openPorts: Array.from(ports),
             hostname: host.hostname,
-            discoverySource: 'Shelly Gen1 Wi‑Fi',
+            discoverySource: 'Shelly Wi‑Fi Directo',
             manufacturer: 'Shelly',
             model: info.type,
             online: true,
@@ -502,11 +653,10 @@ async function classifyNativeLanHost(host: NativeLanHost): Promise<SmartDevice> 
       }
     }
 
-    // 6c. WLED Smart Lights / Strips
     if (wledRes && wledRes.response.ok) {
       try {
         const info = await wledRes.response.json();
-        if (info && (info.brand === 'WLED' || info.ver && info.leds)) {
+        if (info && (info.brand === 'WLED' || (info.ver && info.leds))) {
           const st = await fetchWithTimeout(`http://${ip}/json/state`, 500);
           const stJson = st && st.response.ok ? await st.response.json() : null;
           return {
@@ -536,7 +686,6 @@ async function classifyNativeLanHost(host: NativeLanHost): Promise<SmartDevice> 
       }
     }
 
-    // 6d. Sonoff / Tasmota
     if (tasmotaRes && tasmotaRes.response.ok) {
       try {
         const info = await tasmotaRes.response.json();
@@ -545,7 +694,7 @@ async function classifyNativeLanHost(host: NativeLanHost): Promise<SmartDevice> 
             info.Status?.FriendlyName?.[0] ||
             info.Status?.DeviceName ||
             hostLabel ||
-            `Tasmota (${ip})`;
+            `Sonoff / Tasmota (${ip})`;
           const powerStr = String(info.StatusSTS?.POWER || info.StatusSTS?.POWER1 || 'OFF');
           return {
             id: `tasmota:${ip}`,
@@ -558,7 +707,7 @@ async function classifyNativeLanHost(host: NativeLanHost): Promise<SmartDevice> 
             mac: normalizeMac(info.StatusNET?.Mac) || baseMac,
             openPorts: Array.from(ports),
             hostname: host.hostname,
-            discoverySource: 'Tasmota HTTP Directo',
+            discoverySource: 'Tasmota Wi‑Fi Directo',
             manufacturer: 'Tasmota / Sonoff',
             model: info.StatusFWR?.Hardware || 'Smart Wi‑Fi',
             online: true,
@@ -573,7 +722,6 @@ async function classifyNativeLanHost(host: NativeLanHost): Promise<SmartDevice> 
       }
     }
 
-    // 6e. Philips Hue Bridge
     if (hueCfgRes && hueCfgRes.response.ok) {
       try {
         const cfg = await hueCfgRes.response.json();
@@ -590,12 +738,10 @@ async function classifyNativeLanHost(host: NativeLanHost): Promise<SmartDevice> 
             openPorts: Array.from(ports),
             hostname: host.hostname,
             discoverySource: 'Philips Hue Local',
-            manufacturer: 'Signify / Philips Hue',
+            manufacturer: 'Philips Hue',
             model: cfg.modelid || 'Hue Bridge',
             online: true,
             isOn: true,
-            needsPairing: true,
-            pairingHint: 'Presiona el botón físico del puente Hue y toca "Vincular Hue"',
             latencyMs: host.latencyMs || hueCfgRes.latencyMs,
             controllable: true,
           };
@@ -605,64 +751,71 @@ async function classifyNativeLanHost(host: NativeLanHost): Promise<SmartDevice> 
       }
     }
 
-    // 6f. Sony Bravia Smart TV
-    if (sonyRes && sonyRes.response.ok) {
-      try {
-        const sonyJson = await sonyRes.response.json();
-        if (Array.isArray(sonyJson?.result) && sonyJson.result[0]?.status) {
-          const isActive = sonyJson.result[0].status === 'active';
-          return {
-            id: `sony_bravia:${ip}`,
-            name: ssdpFriendly || hostLabel || `Sony Bravia TV (${ip})`,
-            room: 'TV y Audio',
-            category: 'tv',
-            protocol: 'sony_bravia',
-            ip,
-            port: 80,
-            mac: baseMac,
-            openPorts: Array.from(ports),
-            hostname: host.hostname,
-            discoverySource: 'Sony Bravia IP Control',
-            manufacturer: 'Sony',
-            model: ssdpModel || 'Bravia Smart TV',
-            online: true,
-            isOn: isActive,
-            needsPairing: true,
-            pairingHint: 'Configura la clave PSK (ej. 0000) en Editar para encender/apagar',
-            upnpRenderingUrl: upnpUrls.renderingUrl,
-            upnpAvTransportUrl: upnpUrls.avTransportUrl,
-            latencyMs: host.latencyMs || sonyRes.latencyMs,
-            controllable: true,
-          };
+    if ((sonyRes && sonyRes.response.ok) || ports.has(20060)) {
+      let isActive = true;
+      if (sonyRes && sonyRes.response.ok) {
+        try {
+          const sonyJson = await sonyRes.response.json();
+          if (Array.isArray(sonyJson?.result) && sonyJson.result[0]?.status) {
+            isActive = sonyJson.result[0].status === 'active';
+          }
+        } catch {
+          // ignore
         }
-      } catch {
-        // continue
       }
+      return {
+        id: `sony_bravia:${ip}`,
+        name: ssdpFriendly || hostLabel || `Sony Bravia TV (${ip})`,
+        room: 'TV y Audio',
+        category: 'tv',
+        protocol: 'sony_bravia',
+        ip,
+        port: ports.has(20060) ? 20060 : 80,
+        mac: baseMac,
+        openPorts: Array.from(ports),
+        hostname: host.hostname,
+        discoverySource: 'Sony Bravia Wi‑Fi',
+        manufacturer: 'Sony',
+        model: ssdpModel || 'Bravia Smart TV',
+        online: true,
+        isOn: isActive,
+        upnpRenderingUrl: upnpUrls.renderingUrl,
+        upnpAvTransportUrl: upnpUrls.avTransportUrl,
+        latencyMs: host.latencyMs,
+        controllable: true,
+      };
     }
   }
 
-  // 7. Chromecast / Google Nest / Google TV / Android TV (:8008, :8009, _googlecast._tcp.)
-  if (ports.has(8008) || ports.has(8009) || mdns.some((s) => s.includes('googlecast'))) {
-    let castName = host.mdnsName || ssdpFriendly || host.hostname || `Google Cast (${ip})`;
-    let castModel = ssdpModel || 'Chromecast / Google TV';
+  // 7. Chromecast / Google TV / Android TV / Panavox Android TV (:8008, :8009, :6466)
+  if (
+    ports.has(8008) ||
+    ports.has(8009) ||
+    ports.has(6466) ||
+    mdns.some((s) => s.includes('googlecast') || s.includes('androidtvremote'))
+  ) {
+    let castName = host.mdnsName || ssdpFriendly || host.hostname || `Smart TV / Cast (${ip})`;
+    let castModel = ssdpModel || (ports.has(6466) ? 'Android TV / Google TV' : 'Chromecast');
     let castMac = baseMac;
-    const castRes = await fetchWithTimeout(`http://${ip}:8008/setup/eureka_info`, 750);
-    if (castRes && castRes.response.ok) {
-      try {
-        const info = await castRes.response.json();
-        if (info?.name) castName = info.name;
-        if (info?.model_name) castModel = info.model_name;
-        if (info?.mac_address) castMac = normalizeMac(info.mac_address) || castMac;
-      } catch {
-        // ignore
+    if (ports.has(8008)) {
+      const castRes = await fetchWithTimeout(`http://${ip}:8008/setup/eureka_info`, 750);
+      if (castRes && castRes.response.ok) {
+        try {
+          const info = await castRes.response.json();
+          if (info?.name) castName = info.name;
+          if (info?.model_name) castModel = info.model_name;
+          if (info?.mac_address) castMac = normalizeMac(info.mac_address) || castMac;
+        } catch {
+          // ignore
+        }
       }
     }
     const lowerM = `${castName} ${castModel}`.toLowerCase();
     const isSpeaker =
       lowerM.includes('nest') ||
-      lowerM.includes('home') ||
-      lowerM.includes('mini') ||
-      lowerM.includes('audio');
+      lowerM.includes('home mini') ||
+      lowerM.includes('nest mini') ||
+      lowerM.includes('nest audio');
     return {
       id: `cast:${ip}`,
       name: castName,
@@ -674,8 +827,8 @@ async function classifyNativeLanHost(host: NativeLanHost): Promise<SmartDevice> 
       mac: castMac,
       openPorts: Array.from(ports),
       hostname: host.hostname,
-      discoverySource: 'Google Cast / DIAL',
-      manufacturer: 'Google',
+      discoverySource: 'Android TV / Google Cast',
+      manufacturer: ssdpManufacturer || 'Google / Android TV',
       model: castModel,
       online: true,
       isOn: true,
@@ -683,14 +836,11 @@ async function classifyNativeLanHost(host: NativeLanHost): Promise<SmartDevice> 
       upnpAvTransportUrl: upnpUrls.avTransportUrl,
       sources: isSpeaker ? undefined : ['YouTube', 'Netflix', 'Spotify'],
       latencyMs: host.latencyMs,
-      controllable: !isSpeaker || Boolean(upnpUrls.renderingUrl),
-      pairingHint: isSpeaker
-        ? 'Usa el botón Gemini para controlar tu parlante Google Nest por voz'
-        : undefined,
+      controllable: true,
     };
   }
 
-  // 8. Home Assistant Hub (:8123 or _home-assistant._tcp.)
+  // 8. Home Assistant Hub (:8123)
   if (ports.has(8123) || mdns.some((s) => s.includes('home-assistant'))) {
     return {
       id: `ha_hub:${ip}`,
@@ -703,7 +853,7 @@ async function classifyNativeLanHost(host: NativeLanHost): Promise<SmartDevice> 
       mac: baseMac,
       openPorts: Array.from(ports),
       hostname: host.hostname,
-      discoverySource: 'mDNS / TCP :8123',
+      discoverySource: 'Home Assistant :8123',
       manufacturer: 'Home Assistant',
       model: 'Hub Domótico Local',
       online: true,
@@ -713,38 +863,37 @@ async function classifyNativeLanHost(host: NativeLanHost): Promise<SmartDevice> 
     };
   }
 
-  // 9. Tuya / Smart Life Local Wi-Fi Device (:6668 / :6669)
-  if (ports.has(6668) || ports.has(6669)) {
+  // 9. Tuya / Smart Life (UDP :6666/:6667 or TCP :6668) — Zero-Key Ready!
+  if (hint === 'tuya' || ports.has(6668) || ports.has(6669)) {
     return {
       id: `tuya:${ip}`,
-      name: hostLabel || `Tuya / Smart Life (${ip})`,
+      name: hostLabel || `Smart Life / Tuya (${ip})`,
       room: 'Luces y Enchufes',
-      category: 'switch',
+      category: 'light',
       protocol: 'tuya_lan',
       ip,
       port: 6668,
       mac: baseMac,
+      tuyaDeviceId: metaObj?.gwId || undefined,
       openPorts: Array.from(ports),
       hostname: host.hostname,
-      discoverySource: 'Tuya Wi‑Fi :6668',
-      manufacturer: 'Tuya / Smart Life',
-      model: 'Enchufe o Luz Smart Wi‑Fi',
+      discoverySource: 'Smart Life / Tuya Wi‑Fi',
+      manufacturer: 'Smart Life / Tuya',
+      model: 'Foco o Enchufe Wi‑Fi',
       online: true,
       isOn: false,
-      needsPairing: true,
-      pairingHint: 'Configura su Local Key en Editar o contrólalo vía Gemini / Google Home',
       latencyMs: host.latencyMs,
       controllable: true,
     };
   }
 
-  // 10. TP-Link Tapo (:20002)
+  // 10. TP-Link Tapo (:20002) — Zero-Key Ready!
   if (ports.has(20002)) {
     return {
       id: `tapo:${ip}`,
       name: hostLabel || `TP-Link Tapo (${ip})`,
       room: 'Luces y Enchufes',
-      category: 'switch',
+      category: 'light',
       protocol: 'tapo_lan',
       ip,
       port: 20002,
@@ -752,20 +901,66 @@ async function classifyNativeLanHost(host: NativeLanHost): Promise<SmartDevice> 
       openPorts: Array.from(ports),
       hostname: host.hostname,
       discoverySource: 'TP-Link Tapo Wi‑Fi',
-      manufacturer: 'TP-Link',
-      model: 'Tapo Smart Wi‑Fi',
+      manufacturer: 'TP-Link Tapo',
+      model: 'Foco o Enchufe Smart',
       online: true,
-      isOn: true,
-      pairingHint: 'Contrólalo con el botón Gemini / Google Home o vía Home Assistant',
+      isOn: false,
       latencyMs: host.latencyMs,
-      controllable: false,
+      controllable: true,
     };
   }
 
-  // 11. SSDP / UPnP MediaRenderer & Hue Bridge fallback (Hisense, TCL, Philips, Xiaomi TV, Sonos, Bose, DLNA)
+  // 11. Xiaomi Mi Home (:54321 miIO) & Broadlink / AUX (:80 UDP)
+  if (hint === 'miio' || mdns.some((s) => s.includes('miio'))) {
+    return {
+      id: `miio:${ip}`,
+      name: hostLabel || `Xiaomi Mi Home (${ip})`,
+      room: 'Luces y Enchufes',
+      category: 'light',
+      protocol: 'miio_lan',
+      ip,
+      port: 54321,
+      mac: baseMac,
+      openPorts: Array.from(ports),
+      hostname: host.hostname,
+      discoverySource: 'Xiaomi Mi Home Wi‑Fi',
+      manufacturer: 'Xiaomi',
+      model: 'Equipo Smart Wi‑Fi',
+      online: true,
+      isOn: false,
+      latencyMs: host.latencyMs,
+      controllable: true,
+    };
+  }
+
+  if (hint === 'broadlink') {
+    return {
+      id: `broadlink:${ip}`,
+      name: hostLabel || `Aire / Smart Broadlink (${ip})`,
+      room: 'Clima',
+      category: 'climate',
+      protocol: 'broadlink',
+      ip,
+      port: 80,
+      mac: baseMac,
+      openPorts: Array.from(ports),
+      hostname: host.hostname,
+      discoverySource: 'Broadlink / AUX Wi‑Fi',
+      manufacturer: 'Broadlink / Panavox AUX',
+      model: 'Control Smart Wi‑Fi',
+      online: true,
+      isOn: false,
+      temperature: 23,
+      hvacMode: 'cool',
+      latencyMs: host.latencyMs,
+      controllable: true,
+    };
+  }
+
+  // 12. SSDP / UPnP MediaRenderer (Panavox, Hisense, TCL, Philips, Xiaomi TV, Sonos, Bose)
   if (ssdpXml) {
     const manufacturer = ssdpManufacturer || 'UPnP Wi‑Fi';
-    const modelName = ssdpModel || host.ssdpServer || 'UPnP';
+    const modelName = ssdpModel || host.ssdpServer || 'Smart Wi‑Fi';
     if (ssdpCombined.includes('philips hue') || ssdpCombined.includes('ipbridge')) {
       return {
         id: `hue_bridge:${ip}`,
@@ -778,13 +973,11 @@ async function classifyNativeLanHost(host: NativeLanHost): Promise<SmartDevice> 
         mac: baseMac,
         openPorts: Array.from(ports),
         hostname: host.hostname,
-        discoverySource: 'SSDP Hue Bridge',
+        discoverySource: 'Philips Hue Bridge',
         manufacturer: 'Philips Hue',
         model: modelName,
         online: true,
         isOn: true,
-        needsPairing: true,
-        pairingHint: 'Presiona el botón físico del puente Hue y toca "Vincular Hue"',
         latencyMs: host.latencyMs,
         controllable: true,
       };
@@ -792,11 +985,12 @@ async function classifyNativeLanHost(host: NativeLanHost): Promise<SmartDevice> 
 
     const isTv =
       ssdpCombined.includes('tv') ||
-      ssdpCombined.includes('mediarenderer') && ssdpCombined.includes('display') ||
-      ssdpCombined.includes('bravia') ||
+      ssdpCombined.includes('panavox') ||
+      ssdpCombined.includes('vidaa') ||
       ssdpCombined.includes('hisense') ||
       ssdpCombined.includes('tcl') ||
-      ssdpCombined.includes('philips');
+      ssdpCombined.includes('philips') ||
+      (ssdpCombined.includes('mediarenderer') && ssdpCombined.includes('display'));
     const isSpeaker =
       ports.has(1400) ||
       ssdpCombined.includes('sonos') ||
@@ -805,19 +999,17 @@ async function classifyNativeLanHost(host: NativeLanHost): Promise<SmartDevice> 
       ssdpCombined.includes('denon') ||
       Boolean(upnpUrls.renderingUrl && !isTv);
 
-    const hasUpnpControl = Boolean(upnpUrls.renderingUrl || upnpUrls.avTransportUrl);
-
     return {
       id: `upnp:${ip}`,
       name: ssdpFriendly || hostLabel || `${manufacturer} (${ip})`,
-      room: isTv || isSpeaker ? 'TV y Audio' : 'Red Wi‑Fi',
-      category: isTv ? 'tv' : isSpeaker ? 'speaker' : 'network',
+      room: isTv || isSpeaker ? 'TV y Audio' : 'Casa',
+      category: isTv ? 'tv' : isSpeaker ? 'speaker' : 'switch',
       protocol: isTv ? 'upnp_tv' : isSpeaker ? 'upnp_speaker' : 'lan_host',
       ip,
       mac: baseMac,
       openPorts: Array.from(ports),
       hostname: host.hostname,
-      discoverySource: hasUpnpControl ? 'UPnP / DLNA Control' : 'SSDP / UPnP',
+      discoverySource: 'UPnP / DLNA Directo',
       manufacturer,
       model: modelName,
       online: true,
@@ -825,11 +1017,11 @@ async function classifyNativeLanHost(host: NativeLanHost): Promise<SmartDevice> 
       upnpRenderingUrl: upnpUrls.renderingUrl,
       upnpAvTransportUrl: upnpUrls.avTransportUrl,
       latencyMs: host.latencyMs,
-      controllable: hasUpnpControl,
+      controllable: !isLikelyRouter,
     };
   }
 
-  // 12. ESPHome, Sonos (:1400), Matter/HomeKit, PCs (:445 -> Wake-on-LAN), Routers, Cameras, Apple
+  // 13. ESPHome, PCs, Routers, Speakers, Matter, Generic Smart Wi-Fi hosts
   if (mdns.some((s) => s.includes('esphome'))) {
     return {
       id: `esphome:${ip}`,
@@ -863,70 +1055,92 @@ async function classifyNativeLanHost(host: NativeLanHost): Promise<SmartDevice> 
       mac: baseMac,
       openPorts: Array.from(ports),
       hostname: host.hostname,
-      discoverySource: 'PC en Red (Wake-on-LAN)',
+      discoverySource: 'PC en Wi‑Fi',
       manufacturer: 'PC / Laptop',
-      model: baseMac ? `Wake-on-LAN (${baseMac})` : 'Configura MAC para encender por Wi‑Fi',
+      model: 'Windows / Mac',
       online: true,
       isOn: true,
-      needsPairing: !baseMac,
-      pairingHint: !baseMac ? 'Ingresa su MAC en Editar para encenderla con Wake-on-LAN' : undefined,
       latencyMs: host.latencyMs,
       controllable: true,
     };
   }
 
-  let category: DeviceCategory = 'network';
-  let manufacturer = 'Dispositivo en Wi‑Fi';
-  let model = ports.size > 0 ? `Puertos: ${Array.from(ports).join(', ')}` : 'Activo en LAN';
+  if (isLikelyRouter) {
+    return {
+      id: `router:${ip}`,
+      name: hostLabel || `Router Wi‑Fi (${ip})`,
+      room: 'Red Wi‑Fi',
+      category: 'network',
+      protocol: 'lan_host',
+      ip,
+      mac: baseMac,
+      openPorts: Array.from(ports),
+      hostname: host.hostname,
+      discoverySource: 'Gateway Wi‑Fi',
+      manufacturer: 'Router / Módem',
+      model: ports.size > 0 ? `Puertos: ${Array.from(ports).join(', ')}` : 'Gateway Local',
+      online: true,
+      isOn: true,
+      latencyMs: host.latencyMs,
+      controllable: false,
+    };
+  }
+
+  // Classify remaining hosts intelligently by hostname/mDNS hints & enable direct Power button!
+  const lowerHost = hostLabel.toLowerCase();
+  let category: DeviceCategory = 'switch';
+  let manufacturer = 'Equipo Wi‑Fi';
+  let model = ports.size > 0 ? `Puertos: ${Array.from(ports).join(', ')}` : 'Conectado al Wi‑Fi';
   let friendlyName = hostLabel || `Dispositivo Wi‑Fi (${ip})`;
 
-  if (ports.has(53) || ip.endsWith('.1') || ip.endsWith('.254')) {
-    manufacturer = 'Router / Gateway Wi‑Fi';
-    model = ports.size > 0 ? `Gateway (${Array.from(ports).join(', ')})` : 'Gateway Local';
-    friendlyName = hostLabel || `Router Wi‑Fi (${ip})`;
-  } else if (ports.has(1400) || mdns.some((s) => s.includes('spotify'))) {
+  if (
+    lowerHost.includes('aire') ||
+    lowerHost.includes('ac-') ||
+    lowerHost.includes('gree') ||
+    lowerHost.includes('midea') ||
+    lowerHost.includes('panavox')
+  ) {
+    category = 'climate';
+    manufacturer = 'Clima Wi‑Fi';
+  } else if (
+    lowerHost.includes('bulb') ||
+    lowerHost.includes('light') ||
+    lowerHost.includes('lamp') ||
+    lowerHost.includes('luz') ||
+    lowerHost.includes('wiz') ||
+    lowerHost.includes('tuya') ||
+    lowerHost.includes('tapo')
+  ) {
+    category = 'light';
+    manufacturer = 'Luz Smart Wi‑Fi';
+  } else if (ports.has(1400) || mdns.some((s) => s.includes('spotify')) || lowerHost.includes('echo') || lowerHost.includes('alexa')) {
     category = 'speaker';
-    manufacturer = 'Parlante Smart Wi‑Fi';
-    friendlyName = hostLabel || `Parlante Wi‑Fi (${ip})`;
-  } else if (mdns.some((s) => s.includes('matter') || s.includes('hap'))) {
-    category = 'switch';
-    manufacturer = 'Matter / HomeKit';
-    friendlyName = hostLabel || `Accesorio Smart (${ip})`;
-  } else if (ports.has(554)) {
-    manufacturer = 'Cámara IP Wi‑Fi';
-    model = 'Stream RTSP :554';
-    friendlyName = hostLabel || `Cámara Wi‑Fi (${ip})`;
+    manufacturer = lowerHost.includes('echo') || lowerHost.includes('alexa') ? 'Amazon Echo' : 'Parlante Wi‑Fi';
   } else if (ports.has(62078) || mdns.some((s) => s.includes('airplay'))) {
     manufacturer = 'Apple';
     model = 'iPhone / iPad / Apple TV';
-    friendlyName = hostLabel || `Dispositivo Apple (${ip})`;
   }
 
   return {
     id: `lan:${ip}`,
     name: friendlyName,
-    room: 'Red Wi‑Fi',
+    room: category === 'climate' ? 'Clima' : category === 'light' ? 'Luces y Enchufes' : 'Casa',
     category,
     protocol: 'lan_host',
     ip,
     mac: baseMac,
     openPorts: Array.from(ports),
     hostname: host.hostname,
-    discoverySource: mdns.length > 0 ? 'mDNS + TCP' : 'TCP / Ping Nativo',
+    discoverySource: mdns.length > 0 ? 'mDNS Wi‑Fi' : 'Ping / Wi‑Fi Real',
     manufacturer,
     model,
     online: true,
-    isOn: true,
+    isOn: false,
     latencyMs: host.latencyMs,
-    controllable: false,
+    controllable: true,
   };
 }
 
-/**
- * Merges newly scanned Wi-Fi devices with previously saved devices so user customizations
- * (custom names, rooms, paired Samsung/LG/Hue tokens, Tuya local keys, MAC addresses, and Hue bulbs)
- * are never lost on re-scan!
- */
 export function mergeScannedWithSavedDevices(
   saved: SmartDevice[],
   scanned: SmartDevice[]
@@ -950,15 +1164,6 @@ export function mergeScannedWithSavedDevices(
       continue;
     }
 
-    const authToken = prev.authToken || fresh.authToken;
-    const tuyaLocalKey = prev.tuyaLocalKey || fresh.tuyaLocalKey;
-    const tuyaDeviceId = prev.tuyaDeviceId || fresh.tuyaDeviceId;
-    const mac = prev.mac || fresh.mac;
-    const hasValidAuth =
-      Boolean(authToken) ||
-      Boolean(tuyaDeviceId && tuyaLocalKey && tuyaLocalKey.length === 16) ||
-      (fresh.protocol === 'wol_pc' && Boolean(mac));
-
     const merged: SmartDevice = {
       ...fresh,
       id: prev.userCustomized ? prev.id : fresh.id,
@@ -967,23 +1172,22 @@ export function mergeScannedWithSavedDevices(
       category: prev.userCustomized ? prev.category : fresh.category,
       protocol: prev.userCustomized ? prev.protocol : fresh.protocol,
       controllable: prev.userCustomized ? prev.controllable : fresh.controllable,
-      mac,
-      authToken,
-      tuyaDeviceId,
-      tuyaLocalKey,
+      mac: prev.mac || fresh.mac,
+      authToken: prev.authToken || fresh.authToken,
+      tuyaDeviceId: prev.tuyaDeviceId || fresh.tuyaDeviceId,
+      tuyaLocalKey: prev.tuyaLocalKey || fresh.tuyaLocalKey,
       tuyaVersion: prev.tuyaVersion || fresh.tuyaVersion,
       tuyaDpId: prev.tuyaDpId || fresh.tuyaDpId,
       customOnUrl: prev.customOnUrl || fresh.customOnUrl,
       customOffUrl: prev.customOffUrl || fresh.customOffUrl,
       customMethod: prev.customMethod || fresh.customMethod,
       userCustomized: prev.userCustomized,
-      needsPairing: hasValidAuth ? false : fresh.needsPairing,
+      needsPairing: false,
     };
 
     mergedMap.set(merged.id, merged);
   }
 
-  // Keep paired individual Philips Hue lights & user-customized manual devices
   for (const prev of saved) {
     if (prev.protocol === 'hue' || prev.id.startsWith('manual_') || prev.userCustomized) {
       const alreadyByIp =
@@ -991,7 +1195,7 @@ export function mergeScannedWithSavedDevices(
         prev.ip &&
         Array.from(mergedMap.values()).some((m) => m.ip === prev.ip && m.protocol !== 'hue');
       if (!mergedMap.has(prev.id) && !alreadyByIp) {
-        mergedMap.set(prev.id, prev);
+        mergedMap.set(prev.id, { ...prev, needsPairing: false });
       }
     }
   }
@@ -1086,9 +1290,9 @@ export async function scanLocalWifiSubnet(
     const pendingClassification: Promise<void>[] = [];
 
     const classifyIfUpdated = (rawHost: NativeLanHost) => {
-      const signature = `${rawHost.ip}|${(rawHost.openPorts || []).join(',')}|${(
-        rawHost.mdnsServices || []
-      ).join(',')}|${rawHost.ssdpLocation || ''}`;
+      const signature = `${rawHost.ip}|${rawHost.protoHint || ''}|${(
+        rawHost.openPorts || []
+      ).join(',')}|${(rawHost.mdnsServices || []).join(',')}|${rawHost.ssdpLocation || ''}`;
       if (lastKeyByIp.get(rawHost.ip) === signature) return;
       lastKeyByIp.set(rawHost.ip, signature);
 
@@ -1138,7 +1342,13 @@ export async function scanLocalWifiSubnet(
       await Promise.allSettled(pendingClassification);
       for (const h of finalHosts) {
         const existing = discoveredByIp.get(h.ip);
-        if (!existing || (existing.protocol === 'lan_host' && (h.openPorts?.length || 0) > (existing.openPorts?.length || 0))) {
+        const shouldReclassify =
+          !existing ||
+          (existing.protocol === 'lan_host' &&
+            (Boolean(h.protoHint) ||
+              (h.openPorts?.length || 0) > (existing.openPorts?.length || 0) ||
+              Boolean(h.hostname && !existing.hostname)));
+        if (shouldReclassify) {
           const dev = await classifyNativeLanHost(h);
           discoveredByIp.set(h.ip, dev);
         }
@@ -1165,7 +1375,6 @@ export async function scanLocalWifiSubnet(
     return finalDevices;
   }
 
-  // Fallback HTTP Probe Sweep (Web / Expo Go)
   const hosts: string[] = [`${cleanPrefix}.1`, `${cleanPrefix}.254`];
   for (let i = 2; i <= 253; i++) {
     hosts.push(`${cleanPrefix}.${i}`);

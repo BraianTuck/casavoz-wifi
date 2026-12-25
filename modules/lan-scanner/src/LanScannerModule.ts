@@ -13,9 +13,27 @@ declare class LanScannerNativeModule extends NativeModule<LanScannerModuleEvents
   probeIpAsync(ip: string, customPort: number): Promise<NativeLanHost | null>;
   isGeminiAppInstalledAsync(): Promise<boolean>;
   openGeminiVoiceOverlayAsync(): Promise<GeminiAppLaunchResult>;
-  sendToGeminiAppAsync(prompt: string): Promise<GeminiAppLaunchResult>;
+  sendToGeminiAppAsync(prompt: string): Promise<NativeCommandResult & GeminiAppLaunchResult>;
   sendWakeOnLanAsync(macAddress: string, broadcastIp: string): Promise<NativeCommandResult>;
   kasaCommandAsync(ip: string, payloadJson: string): Promise<NativeCommandResult>;
+  wizCommandAsync(ip: string, payloadJson: string): Promise<NativeCommandResult>;
+  greeAcCommandAsync(
+    ip: string,
+    colsJsonArray: string,
+    datJsonArray: string
+  ): Promise<NativeCommandResult>;
+  yeelightCommandAsync(
+    ip: string,
+    method: string,
+    paramsJsonArray: string
+  ): Promise<NativeCommandResult>;
+  sonySimpleIpCommandAsync(ip: string, commandLine: string): Promise<NativeCommandResult>;
+  goveeCommandAsync(ip: string, payloadJson: string): Promise<NativeCommandResult>;
+  lifxCommandAsync(
+    ip: string,
+    turnOn: boolean,
+    brightnessPct: number
+  ): Promise<NativeCommandResult>;
   samsungTvCommandAsync(ip: string, keyCmd: string, savedToken: string): Promise<NativeCommandResult>;
   lgWebOsCommandAsync(
     ip: string,

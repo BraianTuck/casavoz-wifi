@@ -12,6 +12,14 @@ export type DeviceCategory =
 
 export type DeviceProtocol =
   | 'home_assistant'
+  | 'wiz_lan'
+  | 'gree_ac'
+  | 'midea_ac'
+  | 'yeelight'
+  | 'miio_lan'
+  | 'govee_lan'
+  | 'lifx_lan'
+  | 'broadlink'
   | 'shelly'
   | 'tasmota'
   | 'sonoff_diy'
@@ -52,7 +60,7 @@ export interface SmartDevice {
   model?: string;
   online: boolean;
   isOn: boolean;
-  // Pairing & authentication for direct LAN control
+  // Automatic tokens (negotiated automatically without asking user for keys)
   needsPairing?: boolean;
   pairingHint?: string;
   authToken?: string;
