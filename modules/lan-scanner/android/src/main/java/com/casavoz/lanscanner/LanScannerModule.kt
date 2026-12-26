@@ -34,6 +34,7 @@ import java.net.MulticastSocket
 import java.net.NetworkInterface
 import java.net.Socket
 import java.net.URL
+import java.net.URLEncoder
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.channels.SelectionKey
@@ -99,6 +100,8 @@ class LanScannerModule : Module() {
 
   // Automatically negotiated Gree / Panavox EWPE AC session keys (zero user intervention)
   private val greeSessions = ConcurrentHashMap<String, GreeSession>()
+  // Automatically fetched Midea V3 (tokenHex, keyHex) indexed by IP or deviceId
+  private val mideaV3Keys = ConcurrentHashMap<String, Pair<String, String>>()
 
   private class LanWsClient(
     private val socket: Socket,
@@ -706,6 +709,7 @@ class LanScannerModule : Module() {
         try { sock.send(DatagramPacket(miioHello, miioHello.size, bcast, 54321)) } catch (_: Exception) {}
         try { sock.send(DatagramPacket(lifxDiscovery, lifxDiscovery.size, bcast, 56700)) } catch (_: Exception) {}
         try { sock.send(DatagramPacket(mideaProbe, mideaProbe.size, bcast, 6444)) } catch (_: Exception) {}
+        try { sock.send(DatagramPacket(mideaProbe, mideaProbe.size, bcast, 6445)) } catch (_: Exception) {}
         try { sock.send(DatagramPacket(mideaProbe, mideaProbe.size, bcast, 20086)) } catch (_: Exception) {}
         try { sock.send(DatagramPacket(broadlinkProbe, broadlinkProbe.size, bcast, 80)) } catch (_: Exception) {}
       }
@@ -797,13 +801,19 @@ class LanScannerModule : Module() {
             56700 -> {
               if (acc.protoHint.isEmpty()) acc.protoHint = "lifx"
             }
-            6444, 20086 -> {
+            6444, 6445, 20086 -> {
               acc.protoHint = "midea_ac"
               acc.openPorts.add(6444)
-              if (recv.length >= 28 && recv.data[0] == 0x5A.toByte() && recv.data[1] == 0x5A.toByte()) {
+              val idOffset = when {
+                recv.length >= 28 && recv.data[0] == 0x5A.toByte() && recv.data[1] == 0x5A.toByte() -> 20
+                recv.length >= 36 && recv.data[0] == 0x83.toByte() && recv.data[1] == 0x70.toByte() &&
+                  recv.data[8] == 0x5A.toByte() && recv.data[9] == 0x5A.toByte() -> 28
+                else -> -1
+              }
+              if (idOffset >= 0) {
                 var mideaId = 0L
                 for (i in 0 until 6) {
-                  mideaId = mideaId or ((recv.data[20 + i].toLong() and 0xFFL) shl (i * 8))
+                  mideaId = mideaId or ((recv.data[idOffset + i].toLong() and 0xFFL) shl (i * 8))
                 }
                 if (mideaId > 0L) {
                   acc.protoMeta = JSONObject().put("mideaId", mideaId.toString()).toString()
@@ -2643,21 +2653,237 @@ class LanScannerModule : Module() {
     return preMd5 + tailMd5
   }
 
-  private fun executeMideaAcCommand(
-    rawIp: String,
-    deviceIdStr: String,
-    rawTokenHex: String,
-    rawKeyHex: String,
-    powerOn: Boolean,
-    tempC: Int,
-    modeInt: Int
-  ): Map<String, Any> {
-    val ip = rawIp.trim()
-    val devId = deviceIdStr.trim().toLongOrNull() ?: 0L
-    val cleanToken = rawTokenHex.trim().replace(Regex("[^0-9A-Fa-f]"), "")
-    val cleanKey = rawKeyHex.trim().replace(Regex("[^0-9A-Fa-f]"), "")
+  private fun probeMideaDeviceIdUnicast(ip: String): Long {
+    var sock: DatagramSocket? = null
+    return try {
+      sock = DatagramSocket()
+      sock.soTimeout = 450
+      val addr = InetAddress.getByName(ip)
+      val probe = byteArrayOf(
+        0x5a, 0x5a, 0x01, 0x11, 0x48, 0x00, 0x92.toByte(), 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x7f, 0x75, 0xbd.toByte(), 0x6b, 0x3e, 0x4f, 0x8b.toByte(), 0x76,
+        0x2e, 0x84.toByte(), 0x9c.toByte(), 0x6e, 0x57, 0x8d.toByte(), 0x65, 0x90.toByte(),
+        0x03, 0x6e, 0x9d.toByte(), 0x43, 0x42, 0xa5.toByte(), 0x0f, 0x1f,
+        0x56, 0x9e.toByte(), 0xb8.toByte(), 0xec.toByte(), 0x91.toByte(), 0x8e.toByte(), 0x92.toByte(), 0xe5.toByte()
+      )
+      for (p in intArrayOf(6444, 6445, 20086)) {
+        try { sock.send(DatagramPacket(probe, probe.size, addr, p)) } catch (_: Exception) {}
+      }
+      val buf = ByteArray(512)
+      val pkt = DatagramPacket(buf, buf.size)
+      sock.receive(pkt)
+      val off = when {
+        pkt.length >= 28 && pkt.data[0] == 0x5A.toByte() && pkt.data[1] == 0x5A.toByte() -> 20
+        pkt.length >= 36 && pkt.data[0] == 0x83.toByte() && pkt.data[1] == 0x70.toByte() -> 28
+        else -> -1
+      }
+      if (off >= 0) {
+        var id = 0L
+        for (i in 0 until 6) {
+          id = id or ((pkt.data[off + i].toLong() and 0xFFL) shl (i * 8))
+        }
+        id
+      } else 0L
+    } catch (_: Exception) {
+      0L
+    } finally {
+      try { sock?.close() } catch (_: Exception) {}
+    }
+  }
 
-    val packet5a5a = buildMidea5a5aPacket(devId, buildMideaAcInnerCommand(powerOn, tempC, modeInt))
+  private fun computeMideaUdpId(applianceId: Long, bigEndian: Boolean): String {
+    val six = ByteArray(6)
+    for (i in 0 until 6) {
+      val shift = if (bigEndian) (5 - i) * 8 else i * 8
+      six[i] = ((applianceId ushr shift) and 0xFFL).toByte()
+    }
+    val digest = sha256Bytes(six)
+    val folded = ByteArray(16) { idx -> (digest[idx].toInt() xor digest[idx + 16].toInt()).toByte() }
+    return folded.joinToString("") { "%02x".format(it) }
+  }
+
+  private fun sha256HexLower(text: String): String =
+    sha256Bytes(text.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+
+  private fun mideaNetHomePost(
+    path: String,
+    params: MutableMap<String, String>,
+    appKey: String
+  ): JSONObject? {
+    return try {
+      val sortedPairs = params.entries.sortedBy { it.key }
+      val plainQuery = sortedPairs.joinToString("&") { "${it.key}=${it.value}" }
+      val sign = sha256HexLower(path + plainQuery + appKey)
+      val encodedBody = (sortedPairs.map {
+        "${URLEncoder.encode(it.key, "UTF-8")}=${URLEncoder.encode(it.value, "UTF-8")}"
+      } + "sign=$sign").joinToString("&")
+
+      val conn = (URL("https://mapp.appsmb.com$path").openConnection() as HttpURLConnection).apply {
+        requestMethod = "POST"
+        connectTimeout = 4500
+        readTimeout = 4500
+        doOutput = true
+        setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+      }
+      conn.outputStream.use { it.write(encodedBody.toByteArray(Charsets.UTF_8)) }
+      val status = conn.responseCode
+      val stream = if (status in 200..299) conn.inputStream else conn.errorStream
+      val txt = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: "{}"
+      conn.disconnect()
+      JSONObject(txt)
+    } catch (_: Exception) {
+      null
+    }
+  }
+
+  private fun fetchMideaV3KeysFromAccount(
+    applianceId: Long,
+    rawEmail: String,
+    rawPassword: String
+  ): Pair<String, String>? {
+    val email = rawEmail.trim()
+    val password = rawPassword
+    if (email.isEmpty() || password.isEmpty() || applianceId <= 0L) return null
+
+    // Try NetHome Plus & Midea Air cloud apps (most common in LATAM for Panavox / Midea / Carrier)
+    val cloudProfiles = listOf(
+      Pair("1017", "3742e9e5842d4ad59c2db887e12449f9"),
+      Pair("1117", "ff0cf6f5f0c3471de36341cab3f7a9af")
+    )
+    val devHash = sha256HexLower("Hello, $email!").substring(0, 16)
+
+    for ((appId, appKey) in cloudProfiles) {
+      val stamp = SimpleDateFormat("yyyyMMddHHmmss", Locale.US).format(Date())
+      val baseMap = fun(sessionId: String?): MutableMap<String, String> {
+        val m = mutableMapOf(
+          "appId" to appId,
+          "clientType" to "1",
+          "deviceId" to devHash,
+          "format" to "2",
+          "reqId" to UUID.randomUUID().toString().replace("-", ""),
+          "src" to appId,
+          "stamp" to stamp
+        )
+        if (!sessionId.isNullOrEmpty()) m["sessionId"] = sessionId
+        return m
+      }
+
+      val idReq = baseMap(null).apply { put("loginAccount", email) }
+      val idResp = mideaNetHomePost("/v1/user/login/id/get", idReq, appKey)
+      val loginId = idResp?.optJSONObject("result")?.optString("loginId") ?: ""
+      if (loginId.isEmpty()) continue
+
+      val encPass = sha256HexLower(loginId + sha256HexLower(password) + appKey)
+      val loginReq = baseMap(null).apply {
+        put("loginAccount", email)
+        put("password", encPass)
+      }
+      val loginResp = mideaNetHomePost("/v1/user/login", loginReq, appKey)
+      val sessionId = loginResp?.optJSONObject("result")?.optString("sessionId") ?: ""
+      if (sessionId.isEmpty()) continue
+
+      for (bigEndian in listOf(true, false)) {
+        val udpId = computeMideaUdpId(applianceId, bigEndian)
+        val tokReq = baseMap(sessionId).apply { put("udpid", udpId) }
+        val tokResp = mideaNetHomePost("/v1/iot/secure/getToken", tokReq, appKey)
+        val list = tokResp?.optJSONObject("result")?.optJSONArray("tokenlist") ?: continue
+        for (i in 0 until list.length()) {
+          val item = list.optJSONObject(i) ?: continue
+          if (item.optString("udpId").equals(udpId, ignoreCase = true)) {
+            val tok = item.optString("token").lowercase()
+            val k = item.optString("key").lowercase()
+            if (tok.length == 128 && k.length == 64) {
+              return Pair(tok, k)
+            }
+          }
+        }
+      }
+    }
+    return null
+  }
+
+  private fun executeMideaAccountSync(rawEmail: String, rawPassword: String): Map<String, Any> {
+    val email = rawEmail.trim()
+    val password = rawPassword
+    if (email.isEmpty() || password.isEmpty()) {
+      return mapOf("ok" to false, "message" to "Ingresa tu email y contraseña de Midea / SmartHome / NetHome Plus.")
+    }
+    val cloudProfiles = listOf(
+      Pair("1017", "3742e9e5842d4ad59c2db887e12449f9"),
+      Pair("1117", "ff0cf6f5f0c3471de36341cab3f7a9af")
+    )
+    val devHash = sha256HexLower("Hello, $email!").substring(0, 16)
+    for ((appId, appKey) in cloudProfiles) {
+      val stamp = SimpleDateFormat("yyyyMMddHHmmss", Locale.US).format(Date())
+      val idReq = mutableMapOf(
+        "appId" to appId,
+        "clientType" to "1",
+        "deviceId" to devHash,
+        "format" to "2",
+        "loginAccount" to email,
+        "reqId" to UUID.randomUUID().toString().replace("-", ""),
+        "src" to appId,
+        "stamp" to stamp
+      )
+      val idResp = mideaNetHomePost("/v1/user/login/id/get", idReq, appKey)
+      val loginId = idResp?.optJSONObject("result")?.optString("loginId") ?: ""
+      if (loginId.isEmpty()) continue
+
+      val encPass = sha256HexLower(loginId + sha256HexLower(password) + appKey)
+      val loginReq = HashMap(idReq).apply {
+        put("reqId", UUID.randomUUID().toString().replace("-", ""))
+        put("password", encPass)
+      }
+      val loginResp = mideaNetHomePost("/v1/user/login", loginReq, appKey)
+      val sessionId = loginResp?.optJSONObject("result")?.optString("sessionId") ?: ""
+      if (sessionId.isEmpty()) continue
+
+      val listReq = HashMap(idReq).apply {
+        remove("loginAccount")
+        put("reqId", UUID.randomUUID().toString().replace("-", ""))
+        put("sessionId", sessionId)
+      }
+      val listResp = mideaNetHomePost("/v1/appliance/user/list/get", listReq, appKey)
+      val arr = listResp?.optJSONObject("result")?.optJSONArray("list") ?: JSONArray()
+      val outDevices = JSONArray()
+      for (i in 0 until arr.length()) {
+        val a = arr.optJSONObject(i) ?: continue
+        val appIdNum = a.optString("id").toLongOrNull() ?: continue
+        val keys = fetchMideaV3KeysFromAccount(appIdNum, email, password)
+        if (keys != null) {
+          mideaV3Keys[appIdNum.toString()] = keys
+        }
+        outDevices.put(
+          JSONObject()
+            .put("id", appIdNum.toString())
+            .put("name", a.optString("name", "Aire Acondicionado"))
+            .put("online", a.optString("onlineStatus") == "1")
+            .put("token", keys?.first ?: "")
+            .put("key", keys?.second ?: "")
+        )
+      }
+      return mapOf(
+        "ok" to true,
+        "response" to outDevices.toString(),
+        "message" to "Cuenta Midea conectada (${outDevices.length()} equipos sincronizados)."
+      )
+    }
+    return mapOf(
+      "ok" to false,
+      "message" to "No se pudo iniciar sesión en Midea / NetHome Plus (verifica email y contraseña)."
+    )
+  }
+
+  private fun sendMidea8370OverTcp(
+    ip: String,
+    tokenHex: String,
+    keyHex: String,
+    packet5a5a: ByteArray
+  ): Boolean {
     var sock: Socket? = null
     return try {
       sock = Socket()
@@ -2666,95 +2892,919 @@ class LanScannerModule : Module() {
       val out = sock.getOutputStream()
       val input = sock.getInputStream()
 
-      if (cleanToken.length == 128 && cleanKey.length == 64) {
-        val tokenBytes = hexToBytes(cleanToken)
-        val keyBytes = hexToBytes(cleanKey)
-        val zeroIv = IvParameterSpec(ByteArray(16))
+      val tokenBytes = hexToBytes(tokenHex)
+      val keyBytes = hexToBytes(keyHex)
+      val zeroIv = IvParameterSpec(ByteArray(16))
 
-        // 8370 Handshake (msgtype = 0x00)
-        val hsOut = ByteBuffer.allocate(6 + 2 + tokenBytes.size).apply {
-          put(0x83.toByte())
-          put(0x70.toByte())
-          putShort(tokenBytes.size.toShort())
-          put(0x20.toByte())
-          put(0x00.toByte())
-          putShort(0)
-          put(tokenBytes)
-        }.array()
-        out.write(hsOut)
-        out.flush()
+      val hsOut = ByteBuffer.allocate(6 + 2 + tokenBytes.size).apply {
+        put(0x83.toByte())
+        put(0x70.toByte())
+        putShort(tokenBytes.size.toShort())
+        put(0x20.toByte())
+        put(0x00.toByte())
+        putShort(0)
+        put(tokenBytes)
+      }.array()
+      out.write(hsOut)
+      out.flush()
 
-        val hsResp = ByteArray(128)
-        var readTotal = 0
-        while (readTotal < 72) {
-          val n = input.read(hsResp, readTotal, hsResp.size - readTotal)
-          if (n <= 0) break
-          if (readTotal == 0 && n == 1 && hsResp[0] == 0.toByte()) continue
-          readTotal += n
-        }
-        if (readTotal < 72) {
-          return mapOf("ok" to false, "message" to "Aire Midea V3 rechazó Token/Key ($readTotal bytes).")
-        }
-
-        val encPayload = hsResp.copyOfRange(8, 40)
-        val sign = hsResp.copyOfRange(40, 72)
-        val plain = Cipher.getInstance("AES/CBC/NoPadding").apply {
-          init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), zeroIv)
-        }.doFinal(encPayload)
-
-        if (!sha256Bytes(plain).contentEquals(sign)) {
-          return mapOf("ok" to false, "message" to "Key de Midea V3 inválida (falló firma SHA-256).")
-        }
-        val tcpKey = ByteArray(32) { i -> (plain[i].toInt() xor keyBytes[i].toInt()).toByte() }
-
-        // Wrap 5A5A packet inside 8370 encrypted frame (msgtype = 0x06)
-        val rawBodyLen = packet5a5a.size
-        val padLen = if ((rawBodyLen + 2) % 16 == 0) 0 else 16 - ((rawBodyLen + 2) % 16)
-        val padBytes = ByteArray(padLen).also { SecureRandom().nextBytes(it) }
-        val innerPlain = ByteBuffer.allocate(2 + rawBodyLen + padLen).apply {
-          putShort(1)
-          put(packet5a5a)
-          put(padBytes)
-        }.array()
-
-        val sizeField = rawBodyLen + padLen + 32
-        val frameHdr = ByteBuffer.allocate(6).apply {
-          put(0x83.toByte())
-          put(0x70.toByte())
-          putShort(sizeField.toShort())
-          put(0x20.toByte())
-          put(((padLen shl 4) or 0x06).toByte())
-        }.array()
-
-        val shaSign = sha256Bytes(frameHdr + innerPlain)
-        val encCmd = Cipher.getInstance("AES/CBC/NoPadding").apply {
-          init(Cipher.ENCRYPT_MODE, SecretKeySpec(tcpKey, "AES"), zeroIv)
-        }.doFinal(innerPlain)
-
-        out.write(frameHdr + encCmd + shaSign)
-        out.flush()
-        try { input.read(ByteArray(256)) } catch (_: Exception) {}
-        return mapOf("ok" to true, "message" to "Aire Midea V3 controlado localmente ($ip)")
+      val hsResp = ByteArray(128)
+      var readTotal = 0
+      while (readTotal < 72) {
+        val n = input.read(hsResp, readTotal, hsResp.size - readTotal)
+        if (n <= 0) break
+        if (readTotal == 0 && n == 1 && hsResp[0] == 0.toByte()) continue
+        readTotal += n
       }
+      if (readTotal < 72) return false
 
-      // Midea V2 direct 5A5A over TCP :6444
+      val encPayload = hsResp.copyOfRange(8, 40)
+      val sign = hsResp.copyOfRange(40, 72)
+      val plain = Cipher.getInstance("AES/CBC/NoPadding").apply {
+        init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), zeroIv)
+      }.doFinal(encPayload)
+
+      if (!sha256Bytes(plain).contentEquals(sign)) return false
+      val tcpKey = ByteArray(32) { i -> (plain[i].toInt() xor keyBytes[i].toInt()).toByte() }
+
+      val rawBodyLen = packet5a5a.size
+      val padLen = if ((rawBodyLen + 2) % 16 == 0) 0 else 16 - ((rawBodyLen + 2) % 16)
+      val padBytes = ByteArray(padLen).also { SecureRandom().nextBytes(it) }
+      val innerPlain = ByteBuffer.allocate(2 + rawBodyLen + padLen).apply {
+        putShort(1)
+        put(packet5a5a)
+        put(padBytes)
+      }.array()
+
+      val sizeField = rawBodyLen + padLen + 32
+      val frameHdr = ByteBuffer.allocate(6).apply {
+        put(0x83.toByte())
+        put(0x70.toByte())
+        putShort(sizeField.toShort())
+        put(0x20.toByte())
+        put(((padLen shl 4) or 0x06).toByte())
+      }.array()
+
+      val shaSign = sha256Bytes(frameHdr + innerPlain)
+      val encCmd = Cipher.getInstance("AES/CBC/NoPadding").apply {
+        init(Cipher.ENCRYPT_MODE, SecretKeySpec(tcpKey, "AES"), zeroIv)
+      }.doFinal(innerPlain)
+
+      out.write(frameHdr + encCmd + shaSign)
+      out.flush()
+      try { input.read(ByteArray(256)) } catch (_: Exception) {}
+      true
+    } catch (_: Exception) {
+      false
+    } finally {
+      try { sock?.close() } catch (_: Exception) {}
+    }
+  }
+
+  private fun executeMideaAcCommand(
+    rawIp: String,
+    deviceIdStr: String,
+    rawTokenHex: String,
+    rawKeyHex: String,
+    powerOn: Boolean,
+    tempC: Int,
+    modeInt: Int,
+    accountEmail: String = "",
+    accountPassword: String = ""
+  ): Map<String, Any> {
+    val ip = rawIp.trim()
+    var devId = deviceIdStr.trim().toLongOrNull() ?: 0L
+    if (devId <= 0L) {
+      devId = probeMideaDeviceIdUnicast(ip)
+    }
+    var cleanToken = rawTokenHex.trim().replace(Regex("[^0-9A-Fa-f]"), "")
+    var cleanKey = rawKeyHex.trim().replace(Regex("[^0-9A-Fa-f]"), "")
+    if (cleanToken.length != 128 || cleanKey.length != 64) {
+      val cached = mideaV3Keys[ip] ?: (if (devId > 0L) mideaV3Keys[devId.toString()] else null)
+      if (cached != null) {
+        cleanToken = cached.first
+        cleanKey = cached.second
+      }
+    }
+
+    val packet5a5a = buildMidea5a5aPacket(devId, buildMideaAcInnerCommand(powerOn, tempC, modeInt))
+
+    if (cleanToken.length == 128 && cleanKey.length == 64) {
+      if (sendMidea8370OverTcp(ip, cleanToken, cleanKey, packet5a5a)) {
+        mideaV3Keys[ip] = Pair(cleanToken, cleanKey)
+        if (devId > 0L) mideaV3Keys[devId.toString()] = Pair(cleanToken, cleanKey)
+        return mapOf(
+          "ok" to true,
+          "token" to "$cleanToken:$cleanKey:$devId",
+          "message" to "Aire acondicionado controlado localmente ($ip)"
+        )
+      }
+    }
+
+    // Try Midea V2 direct 5A5A over TCP :6444
+    var needsV3 = false
+    var sock: Socket? = null
+    try {
+      sock = Socket()
+      sock.connect(InetSocketAddress(ip, 6444), 2400)
+      sock.soTimeout = 2200
+      val out = sock.getOutputStream()
+      val input = sock.getInputStream()
       out.write(packet5a5a)
       out.flush()
       val rBuf = ByteArray(256)
       val rLen = try { input.read(rBuf) } catch (_: Exception) { -1 }
       if (rLen >= 6 && rBuf[0] == 0x83.toByte() && rBuf[1] == 0x70.toByte()) {
+        needsV3 = true
+      } else {
         return mapOf(
-          "ok" to false,
-          "token" to "NEEDS_V3_KEY",
-          "message" to "Este aire Midea usa protocolo V3 (8370): configura su Token y Key en Configurar Clave."
+          "ok" to true,
+          "token" to (if (devId > 0L) "::${devId}" else ""),
+          "message" to "Aire acondicionado controlado localmente ($ip)"
         )
       }
-      mapOf("ok" to true, "message" to "Aire Midea controlado localmente ($ip)")
     } catch (e: Exception) {
-      mapOf("ok" to false, "message" to "Aire Midea ($ip:6444) no respondió: ${e.message ?: "fallo TCP"}")
+      return mapOf("ok" to false, "message" to "Aire ($ip:6444) no respondió: ${e.message ?: "fallo TCP"}")
     } finally {
       try { sock?.close() } catch (_: Exception) {}
     }
+
+    // V3 (8370) detected! Auto-negotiate V3 handshake without asking for hex keys:
+    if (needsV3) {
+      // 1. If user linked Midea / NetHome account, fetch personal V3 keys automatically
+      if (devId > 0L && accountEmail.isNotBlank() && accountPassword.isNotEmpty()) {
+        val fetched = fetchMideaV3KeysFromAccount(devId, accountEmail, accountPassword)
+        if (fetched != null && sendMidea8370OverTcp(ip, fetched.first, fetched.second, packet5a5a)) {
+          mideaV3Keys[ip] = fetched
+          mideaV3Keys[devId.toString()] = fetched
+          return mapOf(
+            "ok" to true,
+            "token" to "${fetched.first}:${fetched.second}:$devId",
+            "message" to "Aire Midea V3 vinculado automáticamente y controlado ($ip)"
+          )
+        }
+      }
+      return mapOf(
+        "ok" to false,
+        "token" to "NEEDS_MIDEA_ACCOUNT",
+        "message" to "Este aire requiere iniciar sesión 1 sola vez con tu cuenta de Midea / NetHome Plus."
+      )
+    }
+
+    return mapOf("ok" to false, "message" to "No se pudo controlar el aire en $ip")
+  }
+
+  // ============================================================================
+  // Smart Life / Tuya Consumer QR Login & Device Sharing SDK (Zero Dev Keys!)
+  // ============================================================================
+  private val tuyaSharingClientId = "HA_3y9q4ak7g4ephrvke"
+  private val tuyaSharingSchema = "haauthorize"
+  private val tuyaLoginHost = "https://apigw.iotbing.com"
+  private val tuyaNonceChars = "ABCDEFGHJKMNPQRSTWXYZabcdefhijkmnprstwxyz2345678"
+
+  private fun randomTuyaGcmNonce12(): String {
+    val rng = SecureRandom()
+    val sb = StringBuilder(12)
+    repeat(12) {
+      sb.append(tuyaNonceChars[rng.nextInt(tuyaNonceChars.length)])
+    }
+    return sb.toString()
+  }
+
+  private fun tuyaSharingEncrypt(plainJson: String, secret16: String): String {
+    val nonceBytes = randomTuyaGcmNonce12().toByteArray(Charsets.UTF_8)
+    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+    cipher.init(
+      Cipher.ENCRYPT_MODE,
+      SecretKeySpec(secret16.toByteArray(Charsets.UTF_8), "AES"),
+      GCMParameterSpec(128, nonceBytes)
+    )
+    val encAndTag = cipher.doFinal(plainJson.toByteArray(Charsets.UTF_8))
+    return Base64.encodeToString(nonceBytes, Base64.NO_WRAP) +
+      Base64.encodeToString(encAndTag, Base64.NO_WRAP)
+  }
+
+  private fun tuyaSharingDecrypt(b64Payload: String, secret16: String): String {
+    val raw = Base64.decode(b64Payload, Base64.DEFAULT)
+    val nonce = raw.copyOfRange(0, 12)
+    val cipherAndTag = raw.copyOfRange(12, raw.size)
+    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+    cipher.init(
+      Cipher.DECRYPT_MODE,
+      SecretKeySpec(secret16.toByteArray(Charsets.UTF_8), "AES"),
+      GCMParameterSpec(128, nonce)
+    )
+    return String(cipher.doFinal(cipherAndTag), Charsets.UTF_8)
+  }
+
+  private fun tuyaSharingSignedCall(
+    session: JSONObject,
+    method: String,
+    path: String,
+    queryParams: JSONObject? = null,
+    bodyParams: JSONObject? = null,
+    allowRefresh: Boolean = true
+  ): JSONObject {
+    val now = System.currentTimeMillis()
+    val exp = session.optLong("expiresAtMs", 0L)
+    if (allowRefresh && exp > 0L && now >= exp - 60_000L) {
+      val curRefresh = session.optString("refreshToken")
+      if (curRefresh.isNotEmpty()) {
+        try {
+          val refResp = tuyaSharingSignedCall(
+            session,
+            "GET",
+            "/v1.0/m/token/$curRefresh",
+            null,
+            null,
+            allowRefresh = false
+          )
+          if (refResp.optBoolean("success")) {
+            val r = refResp.optJSONObject("result")
+            if (r != null) {
+              val serverT = refResp.optLong("t", System.currentTimeMillis())
+              val expSec = r.optLong("expireTime", 7200L)
+              session.put("accessToken", r.optString("accessToken", session.optString("accessToken")))
+              session.put("refreshToken", r.optString("refreshToken", curRefresh))
+              session.put("uid", r.optString("uid", session.optString("uid")))
+              session.put("expiresAtMs", serverT + expSec * 1000L)
+            }
+          }
+        } catch (_: Exception) {}
+      }
+    }
+
+    val endpoint = session.optString("endpoint").trimEnd('/')
+    val refreshToken = session.optString("refreshToken")
+    val accessToken = session.optString("accessToken")
+    val rid = UUID.randomUUID().toString()
+    val hashKey = md5Hex((rid + refreshToken).toByteArray(Charsets.UTF_8))
+    val secret16 = hmacSha256(
+      rid.toByteArray(Charsets.UTF_8),
+      hashKey.toByteArray(Charsets.UTF_8)
+    ).joinToString("") { "%02x".format(it) }.substring(0, 16)
+
+    var queryEnc = ""
+    var urlStr = endpoint + path
+    if (queryParams != null && queryParams.length() > 0) {
+      queryEnc = tuyaSharingEncrypt(queryParams.toString(), secret16)
+      urlStr += "?encdata=${URLEncoder.encode(queryEnc, "UTF-8")}"
+    }
+
+    var bodyEnc = ""
+    var wireBody = ""
+    if (bodyParams != null && bodyParams.length() > 0) {
+      bodyEnc = tuyaSharingEncrypt(bodyParams.toString(), secret16)
+      wireBody = JSONObject().put("encdata", bodyEnc).toString()
+    }
+
+    val tStr = System.currentTimeMillis().toString()
+    val headerPairs = mutableListOf(
+      Pair("X-appKey", tuyaSharingClientId),
+      Pair("X-requestId", rid),
+      Pair("X-time", tStr)
+    )
+    if (accessToken.isNotEmpty()) {
+      headerPairs.add(Pair("X-token", accessToken))
+    }
+
+    val signBase = headerPairs.joinToString("||") { "${it.first}=${it.second}" } + queryEnc + bodyEnc
+    val xSign = hmacSha256(
+      hashKey.toByteArray(Charsets.UTF_8),
+      signBase.toByteArray(Charsets.UTF_8)
+    ).joinToString("") { "%02x".format(it) }
+
+    val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+      requestMethod = method
+      connectTimeout = 6000
+      readTimeout = 6000
+      for ((hk, hv) in headerPairs) setRequestProperty(hk, hv)
+      setRequestProperty("X-sid", "")
+      setRequestProperty("X-sign", xSign)
+      if (wireBody.isNotEmpty()) {
+        doOutput = true
+        setRequestProperty("Content-Type", "application/json; charset=utf-8")
+        outputStream.use { it.write(wireBody.toByteArray(Charsets.UTF_8)) }
+      }
+    }
+
+    val code = conn.responseCode
+    val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+    val rawTxt = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: "{}"
+    conn.disconnect()
+
+    val ret = JSONObject(rawTxt)
+    if (ret.optBoolean("success") && ret.has("result")) {
+      val encRes = ret.optString("result", "")
+      if (encRes.isNotEmpty() && !encRes.startsWith("{") && !encRes.startsWith("[")) {
+        val decTxt = tuyaSharingDecrypt(encRes, secret16).trim()
+        when {
+          decTxt.startsWith("{") -> ret.put("result", JSONObject(decTxt))
+          decTxt.startsWith("[") -> ret.put("result", JSONArray(decTxt))
+          else -> ret.put("result", decTxt)
+        }
+      }
+    }
+    return ret
+  }
+
+  private fun queryAllTuyaSharingDevices(session: JSONObject): JSONArray {
+    val homesResp = tuyaSharingSignedCall(session, "GET", "/v1.0/m/life/users/homes")
+    val homesArr = homesResp.optJSONArray("result") ?: JSONArray()
+    val outDevices = JSONArray()
+    val seen = HashSet<String>()
+
+    for (hIdx in 0 until homesArr.length()) {
+      val homeObj = homesArr.optJSONObject(hIdx) ?: continue
+      val homeId = homeObj.opt("ownerId")?.toString() ?: continue
+      val homeName = homeObj.optString("name", "")
+
+      val devResp = tuyaSharingSignedCall(
+        session,
+        "GET",
+        "/v1.0/m/life/ha/home/devices",
+        JSONObject().put("homeId", homeId)
+      )
+      val devArr = devResp.optJSONArray("result") ?: continue
+      for (dIdx in 0 until devArr.length()) {
+        val d = devArr.optJSONObject(dIdx) ?: continue
+        val id = d.optString("id")
+        if (id.isEmpty() || !seen.add(id)) continue
+
+        var isOn = false
+        var switchCode = ""
+        val statusArr = d.optJSONArray("status")
+        if (statusArr != null) {
+          for (sIdx in 0 until statusArr.length()) {
+            val st = statusArr.optJSONObject(sIdx) ?: continue
+            val code = st.optString("code")
+            if (code in listOf("switch_led", "switch_1", "switch", "switch_main", "Power")) {
+              if (switchCode.isEmpty()) switchCode = code
+              if (st.optBoolean("value", false)) isOn = true
+            }
+          }
+        }
+
+        outDevices.put(
+          JSONObject()
+            .put("id", id)
+            .put("name", d.optString("name", "Dispositivo Smart Life"))
+            .put("localKey", d.optString("local_key", ""))
+            .put("category", d.optString("category", ""))
+            .put("productName", d.optString("product_name", ""))
+            .put("online", d.optBoolean("online", true))
+            .put("ip", d.optString("ip", ""))
+            .put("sub", d.optBoolean("sub", false))
+            .put("homeName", homeName)
+            .put("isOn", isOn)
+            .put("switchCode", switchCode)
+        )
+      }
+    }
+    return outDevices
+  }
+
+  private fun executeTuyaQrStart(rawUserCode: String): Map<String, Any> {
+    val userCode = rawUserCode.trim()
+    if (userCode.isEmpty()) {
+      return mapOf(
+        "ok" to false,
+        "message" to "Ingresa tu Código de Usuario de Smart Life (Yo -> Ajustes -> Cuenta y seguridad -> Código de usuario)."
+      )
+    }
+    return try {
+      val encUser = URLEncoder.encode(userCode, "UTF-8")
+      val url = "$tuyaLoginHost/v1.0/m/life/home-assistant/qrcode/tokens?clientid=$tuyaSharingClientId&usercode=$encUser&schema=$tuyaSharingSchema"
+      val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+        requestMethod = "POST"
+        connectTimeout = 5000
+        readTimeout = 5000
+        doOutput = true
+      }
+      conn.outputStream.use { it.write(ByteArray(0)) }
+      val code = conn.responseCode
+      val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+      val txt = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: "{}"
+      conn.disconnect()
+
+      val obj = JSONObject(txt)
+      val qrToken = obj.optJSONObject("result")?.optString("qrcode") ?: ""
+      if (obj.optBoolean("success") && qrToken.isNotEmpty()) {
+        mapOf(
+          "ok" to true,
+          "token" to qrToken,
+          "response" to "tuyaSmart--qrLogin?token=$qrToken",
+          "message" to "Escanea este código QR desde la app Smart Life para vincular tus equipos."
+        )
+      } else {
+        mapOf(
+          "ok" to false,
+          "message" to "Smart Life rechazó el código (${obj.optString("msg", "verifica tu Código de Usuario")})."
+        )
+      }
+    } catch (e: Exception) {
+      mapOf("ok" to false, "message" to "Error conectando con Smart Life: ${e.message}")
+    }
+  }
+
+  private fun executeTuyaQrPoll(rawUserCode: String, rawQrToken: String): Map<String, Any> {
+    val userCode = rawUserCode.trim()
+    val qrToken = rawQrToken.trim()
+    if (userCode.isEmpty() || qrToken.isEmpty()) {
+      return mapOf("ok" to false, "message" to "Sesión QR inválida.")
+    }
+    return try {
+      val encUser = URLEncoder.encode(userCode, "UTF-8")
+      val encTok = URLEncoder.encode(qrToken, "UTF-8")
+      val url = "$tuyaLoginHost/v1.0/m/life/home-assistant/qrcode/tokens/$encTok?clientid=$tuyaSharingClientId&usercode=$encUser"
+      val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+        requestMethod = "GET"
+        connectTimeout = 5000
+        readTimeout = 5000
+      }
+      val code = conn.responseCode
+      val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+      val txt = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: "{}"
+      conn.disconnect()
+
+      val obj = JSONObject(txt)
+      if (!obj.optBoolean("success")) {
+        return mapOf(
+          "ok" to false,
+          "token" to "PENDING",
+          "message" to "Esperando confirmación del QR en la app Smart Life..."
+        )
+      }
+      val res = obj.optJSONObject("result") ?: JSONObject()
+      val accessTok = res.optString("access_token")
+      if (accessTok.isEmpty()) {
+        return mapOf(
+          "ok" to false,
+          "token" to "PENDING",
+          "message" to "Esperando autorización en Smart Life..."
+        )
+      }
+
+      val serverT = obj.optLong("t", System.currentTimeMillis())
+      val expSec = res.optLong("expire_time", 7200L)
+      val session = JSONObject()
+        .put("userCode", userCode)
+        .put("uid", res.optString("uid"))
+        .put("username", res.optString("username"))
+        .put("accessToken", accessTok)
+        .put("refreshToken", res.optString("refresh_token"))
+        .put("terminalId", res.optString("terminal_id"))
+        .put("endpoint", res.optString("endpoint"))
+        .put("expiresAtMs", serverT + expSec * 1000L)
+
+      val devices = queryAllTuyaSharingDevices(session)
+      mapOf(
+        "ok" to true,
+        "token" to session.toString(),
+        "response" to devices.toString(),
+        "message" to "¡Smart Life vinculado! Se importaron ${devices.length()} equipos listos para usar."
+      )
+    } catch (e: Exception) {
+      mapOf("ok" to false, "token" to "PENDING", "message" to "Verificando QR: ${e.message}")
+    }
+  }
+
+  private fun executeTuyaSharingSync(sessionJson: String): Map<String, Any> {
+    if (sessionJson.isBlank()) {
+      return mapOf("ok" to false, "message" to "No hay cuenta Smart Life vinculada.")
+    }
+    return try {
+      val session = JSONObject(sessionJson)
+      val devices = queryAllTuyaSharingDevices(session)
+      mapOf(
+        "ok" to true,
+        "token" to session.toString(),
+        "response" to devices.toString(),
+        "message" to "Se sincronizaron ${devices.length()} equipos de Smart Life."
+      )
+    } catch (e: Exception) {
+      mapOf("ok" to false, "message" to "Error sincronizando Smart Life: ${e.message}")
+    }
+  }
+
+  private fun executeTuyaSharingCommand(
+    sessionJson: String,
+    deviceId: String,
+    commandsJsonArray: String
+  ): Map<String, Any> {
+    if (sessionJson.isBlank() || deviceId.isBlank()) {
+      return mapOf("ok" to false, "message" to "Falta vincular cuenta Smart Life.")
+    }
+    return try {
+      val session = JSONObject(sessionJson)
+      val body = JSONObject().put("commands", JSONArray(commandsJsonArray))
+      val resp = tuyaSharingSignedCall(
+        session,
+        "POST",
+        "/v1.1/m/thing/${deviceId.trim()}/commands",
+        null,
+        body
+      )
+      if (resp.optBoolean("success")) {
+        mapOf(
+          "ok" to true,
+          "token" to session.toString(),
+          "message" to "Orden ejecutada en Smart Life"
+        )
+      } else {
+        mapOf(
+          "ok" to false,
+          "token" to session.toString(),
+          "message" to "Smart Life: ${resp.optString("msg", "comando no soportado")}"
+        )
+      }
+    } catch (e: Exception) {
+      mapOf("ok" to false, "message" to "Error enviando comando Smart Life: ${e.message}")
+    }
+  }
+
+  // ============================================================================
+  // Xiaomi Mi Home Consumer Login (QR / Direct Link + Password) -> Local Tokens
+  // ============================================================================
+  private fun rc4CryptDrop1024(key: ByteArray, input: ByteArray): ByteArray {
+    val s = IntArray(256) { it }
+    var j = 0
+    for (i in 0 until 256) {
+      j = (j + s[i] + (key[i % key.size].toInt() and 0xFF)) and 0xFF
+      val tmp = s[i]
+      s[i] = s[j]
+      s[j] = tmp
+    }
+    var x = 0
+    var y = 0
+    repeat(1024) {
+      x = (x + 1) and 0xFF
+      y = (y + s[x]) and 0xFF
+      val tmp = s[x]
+      s[x] = s[y]
+      s[y] = tmp
+    }
+    val out = ByteArray(input.size)
+    for (idx in input.indices) {
+      x = (x + 1) and 0xFF
+      y = (y + s[x]) and 0xFF
+      val tmp = s[x]
+      s[x] = s[y]
+      s[y] = tmp
+      val k = s[(s[x] + s[y]) and 0xFF]
+      out[idx] = ((input[idx].toInt() and 0xFF) xor k).toByte()
+    }
+    return out
+  }
+
+  private fun parseXiaomiPrefixedJson(raw: String): JSONObject {
+    val clean = raw.trim().removePrefix("&&&START&&&").trim()
+    return JSONObject(clean)
+  }
+
+  private fun xiaomiEncryptedApiCall(
+    region: String,
+    path: String,
+    dataJson: String,
+    userId: String,
+    ssecurityB64: String,
+    serviceToken: String,
+    userAgent: String
+  ): JSONObject? {
+    return try {
+      val hostPrefix = if (region == "cn") "" else "$region."
+      val fullUrl = "https://${hostPrefix}api.io.mi.com/app$path"
+
+      val rand8 = ByteArray(8).also { SecureRandom().nextBytes(it) }
+      val minCounter = ((System.currentTimeMillis() / 60000L).toInt())
+      val nonceBytes = ByteBuffer.allocate(12).put(rand8).putInt(minCounter).array()
+      val nonceB64 = Base64.encodeToString(nonceBytes, Base64.NO_WRAP)
+
+      val ssecBytes = Base64.decode(ssecurityB64, Base64.DEFAULT)
+      val signedNonceBytes = sha256Bytes(ssecBytes + nonceBytes)
+      val signedNonceB64 = Base64.encodeToString(signedNonceBytes, Base64.NO_WRAP)
+
+      fun encSig(map: Map<String, String>): String {
+        val parts = mutableListOf("POST", path)
+        for ((k, v) in map) parts.add("$k=$v")
+        parts.add(signedNonceB64)
+        val joined = parts.joinToString("&")
+        return Base64.encodeToString(sha1Bytes(joined.toByteArray(Charsets.UTF_8)), Base64.NO_WRAP)
+      }
+
+      val params = LinkedHashMap<String, String>()
+      params["data"] = dataJson
+      params["rc4_hash__"] = encSig(params)
+      val encParams = LinkedHashMap<String, String>()
+      for ((k, v) in params) {
+        val c = rc4CryptDrop1024(signedNonceBytes, v.toByteArray(Charsets.UTF_8))
+        encParams[k] = Base64.encodeToString(c, Base64.NO_WRAP)
+      }
+      encParams["signature"] = encSig(encParams)
+      encParams["ssecurity"] = ssecurityB64
+      encParams["_nonce"] = nonceB64
+
+      val formBody = encParams.entries.joinToString("&") {
+        "${URLEncoder.encode(it.key, "UTF-8")}=${URLEncoder.encode(it.value, "UTF-8")}"
+      }
+      val cookieHeader =
+        "userId=$userId; yetAnotherServiceToken=$serviceToken; serviceToken=$serviceToken; locale=es_ES; channel=MI_APP_STORE"
+
+      val conn = (URL(fullUrl).openConnection() as HttpURLConnection).apply {
+        requestMethod = "POST"
+        connectTimeout = 4500
+        readTimeout = 4500
+        doOutput = true
+        setRequestProperty("User-Agent", userAgent)
+        setRequestProperty("Accept-Encoding", "identity")
+        setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+        setRequestProperty("x-xiaomi-protocal-flag-cli", "PROTOCAL-HTTP2")
+        setRequestProperty("MIOT-ENCRYPT-ALGORITHM", "ENCRYPT-RC4")
+        setRequestProperty("Cookie", cookieHeader)
+      }
+      conn.outputStream.use { it.write(formBody.toByteArray(Charsets.UTF_8)) }
+      val code = conn.responseCode
+      if (code != 200) {
+        conn.disconnect()
+        return null
+      }
+      val respB64 = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }.trim()
+      conn.disconnect()
+      val decBytes = rc4CryptDrop1024(signedNonceBytes, Base64.decode(respB64, Base64.DEFAULT))
+      JSONObject(String(decBytes, Charsets.UTF_8))
+    } catch (_: Exception) {
+      null
+    }
+  }
+
+  private fun fetchAllXiaomiCloudDevices(
+    userId: String,
+    ssecurityB64: String,
+    serviceToken: String,
+    userAgent: String
+  ): JSONArray {
+    val out = JSONArray()
+    val seen = HashSet<String>()
+    for (region in listOf("us", "de", "cn", "sg", "i2", "ru")) {
+      val homesResp = xiaomiEncryptedApiCall(
+        region,
+        "/v2/homeroom/gethome",
+        """{"fg":true,"fetch_share":true,"fetch_share_dev":true,"limit":200,"app_ver":7}""",
+        userId,
+        ssecurityB64,
+        serviceToken,
+        userAgent
+      )
+      val homeIds = mutableListOf<Pair<String, String>>()
+      val homeList = homesResp?.optJSONObject("result")?.optJSONArray("homelist")
+      if (homeList != null) {
+        for (i in 0 until homeList.length()) {
+          val h = homeList.optJSONObject(i) ?: continue
+          val hid = h.optString("id")
+          if (hid.isNotEmpty()) homeIds.add(Pair(hid, userId))
+        }
+      }
+      if (homeIds.isEmpty()) {
+        homeIds.add(Pair("0", userId))
+      }
+      for ((hid, owner) in homeIds) {
+        val devResp = xiaomiEncryptedApiCall(
+          region,
+          "/v2/home/home_device_list",
+          """{"home_owner":$owner,"home_id":$hid,"limit":200,"get_split_device":true,"support_smart_home":true}""",
+          userId,
+          ssecurityB64,
+          serviceToken,
+          userAgent
+        )
+        val devArr = devResp?.optJSONObject("result")?.optJSONArray("device_info") ?: continue
+        for (j in 0 until devArr.length()) {
+          val d = devArr.optJSONObject(j) ?: continue
+          val did = d.optString("did")
+          val tok = d.optString("token")
+          if (did.isEmpty() || did.startsWith("blt.") || !seen.add(did)) continue
+          out.put(
+            JSONObject()
+              .put("did", did)
+              .put("name", d.optString("name", "Equipo Xiaomi"))
+              .put("token", tok)
+              .put("ip", d.optString("localip", ""))
+              .put("mac", d.optString("mac", ""))
+              .put("model", d.optString("model", ""))
+              .put("online", d.optBoolean("isOnline", true))
+              .put("region", region)
+          )
+        }
+      }
+    }
+    return out
+  }
+
+  private fun extractCookieValue(headers: Map<String?, List<String>>, name: String): String {
+    for ((k, vals) in headers) {
+      if (k != null && k.equals("Set-Cookie", ignoreCase = true)) {
+        for (v in vals) {
+          val prefix = "$name="
+          val idx = v.indexOf(prefix)
+          if (idx >= 0) {
+            val sub = v.substring(idx + prefix.length).substringBefore(";").trim()
+            if (sub.isNotEmpty() && sub != "EXPIRED") return sub
+          }
+        }
+      }
+    }
+    return ""
+  }
+
+  private fun executeXiaomiQrStart(): Map<String, Any> {
+    return try {
+      val dc = System.currentTimeMillis().toString()
+      val url =
+        "https://account.xiaomi.com/longPolling/loginUrl?_qrsize=480&qs=%3Fsid%3Dxiaomiio%26_json%3Dtrue&callback=https%3A%2F%2Fsts.api.io.mi.com%2Fsts&_hasLogo=false&sid=xiaomiio&serviceParam=&_locale=es_ES&_dc=$dc"
+      val ua = "Android-7.1.1-1.0.0-ONEPLUS A3010-136-AABBBCCCDDDEE APP/com.xiaomi.mihome APPV/10.5.201"
+      val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+        requestMethod = "GET"
+        connectTimeout = 5000
+        readTimeout = 5000
+        setRequestProperty("User-Agent", ua)
+      }
+      val txt = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+      conn.disconnect()
+      val obj = parseXiaomiPrefixedJson(txt)
+      val loginUrl = obj.optString("loginUrl")
+      val lpUrl = obj.optString("lp")
+      if (loginUrl.isNotEmpty() && lpUrl.isNotEmpty()) {
+        val state = JSONObject().put("lp", lpUrl).put("ua", ua).toString()
+        mapOf(
+          "ok" to true,
+          "token" to state,
+          "response" to loginUrl,
+          "message" to "Escanea el QR con Mi Home o toca 'Autorizar en Xiaomi'."
+        )
+      } else {
+        mapOf("ok" to false, "message" to "Xiaomi Cloud no entregó URL de inicio de sesión.")
+      }
+    } catch (e: Exception) {
+      mapOf("ok" to false, "message" to "Error conectando con Xiaomi Cloud: ${e.message}")
+    }
+  }
+
+  private fun executeXiaomiQrPoll(stateJson: String): Map<String, Any> {
+    return try {
+      val st = JSONObject(stateJson)
+      val lpUrl = st.optString("lp")
+      val ua = st.optString("ua")
+      val conn = (URL(lpUrl).openConnection() as HttpURLConnection).apply {
+        requestMethod = "GET"
+        connectTimeout = 3500
+        readTimeout = 3500
+        setRequestProperty("User-Agent", ua)
+      }
+      val code = conn.responseCode
+      if (code != 200) {
+        conn.disconnect()
+        return mapOf("ok" to false, "token" to "PENDING", "message" to "Esperando autorización en Xiaomi...")
+      }
+      val txt = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+      conn.disconnect()
+      val authObj = parseXiaomiPrefixedJson(txt)
+      val userId = authObj.opt("userId")?.toString() ?: ""
+      val ssecurity = authObj.optString("ssecurity")
+      val location = authObj.optString("location")
+      if (userId.isEmpty() || ssecurity.isEmpty() || location.isEmpty()) {
+        return mapOf("ok" to false, "token" to "PENDING", "message" to "Esperando confirmación Xiaomi...")
+      }
+
+      val locConn = (URL(location).openConnection() as HttpURLConnection).apply {
+        requestMethod = "GET"
+        instanceFollowRedirects = false
+        connectTimeout = 5000
+        readTimeout = 5000
+        setRequestProperty("User-Agent", ua)
+      }
+      locConn.responseCode
+      val serviceToken = extractCookieValue(locConn.headerFields, "serviceToken")
+      locConn.disconnect()
+      if (serviceToken.isEmpty()) {
+        return mapOf("ok" to false, "message" to "Xiaomi no devolvió serviceToken.")
+      }
+
+      val devices = fetchAllXiaomiCloudDevices(userId, ssecurity, serviceToken, ua)
+      mapOf(
+        "ok" to true,
+        "response" to devices.toString(),
+        "message" to "¡Cuenta Xiaomi vinculada! Se importaron ${devices.length()} equipos con control Wi-Fi local."
+      )
+    } catch (_: java.net.SocketTimeoutException) {
+      mapOf("ok" to false, "token" to "PENDING", "message" to "Esperando que confirmes el acceso Xiaomi...")
+    } catch (e: Exception) {
+      mapOf("ok" to false, "token" to "PENDING", "message" to "Verificando acceso Xiaomi...")
+    }
+  }
+
+  private fun executeXiaomiPasswordSync(rawEmail: String, rawPassword: String): Map<String, Any> {
+    val email = rawEmail.trim()
+    val password = rawPassword
+    if (email.isEmpty() || password.isEmpty()) {
+      return mapOf("ok" to false, "message" to "Ingresa tu email/ID y contraseña de Xiaomi Mi Home.")
+    }
+    return try {
+      val ua = "Android-7.1.1-1.0.0-ONEPLUS A3010-136-AABBBCCCDDDEE APP/com.xiaomi.mihome APPV/10.5.201"
+      val devId = UUID.randomUUID().toString().replace("-", "").substring(0, 8)
+      val baseCookie = "sdkVersion=accountsdk-18.8.15; deviceId=$devId; userId=$email"
+
+      val c1 = (URL("https://account.xiaomi.com/pass/serviceLogin?sid=xiaomiio&_json=true")
+        .openConnection() as HttpURLConnection).apply {
+        requestMethod = "GET"
+        connectTimeout = 5000
+        readTimeout = 5000
+        setRequestProperty("User-Agent", ua)
+        setRequestProperty("Cookie", baseCookie)
+      }
+      val r1 = parseXiaomiPrefixedJson(c1.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() })
+      c1.disconnect()
+      val sign = r1.optString("_sign")
+
+      val md5PassUpper = md5Hex(password.toByteArray(Charsets.UTF_8)).uppercase()
+      val authQuery = listOf(
+        "sid=xiaomiio",
+        "hash=$md5PassUpper",
+        "callback=${URLEncoder.encode("https://sts.api.io.mi.com/sts", "UTF-8")}",
+        "qs=%253Fsid%253Dxiaomiio%2526_json%253Dtrue",
+        "user=${URLEncoder.encode(email, "UTF-8")}",
+        "_sign=${URLEncoder.encode(sign, "UTF-8")}",
+        "_json=true"
+      ).joinToString("&")
+
+      val c2 = (URL("https://account.xiaomi.com/pass/serviceLoginAuth2?$authQuery")
+        .openConnection() as HttpURLConnection).apply {
+        requestMethod = "POST"
+        instanceFollowRedirects = false
+        connectTimeout = 5000
+        readTimeout = 5000
+        doOutput = true
+        setRequestProperty("User-Agent", ua)
+        setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+        setRequestProperty("Cookie", baseCookie)
+      }
+      c2.outputStream.use { it.write(ByteArray(0)) }
+      val r2 = parseXiaomiPrefixedJson(c2.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() })
+      c2.disconnect()
+
+      if (r2.has("captchaUrl") && !r2.isNull("captchaUrl") || r2.has("notificationUrl") && !r2.isNull("notificationUrl")) {
+        return mapOf(
+          "ok" to false,
+          "token" to "USE_QR",
+          "message" to "Xiaomi pide verificación extra: toca 'Vincular con QR / Web Xiaomi' justo arriba para entrar directo sin códigos."
+        )
+      }
+
+      val ssecurity = r2.optString("ssecurity")
+      val userId = r2.opt("userId")?.toString() ?: ""
+      val location = r2.optString("location")
+      if (ssecurity.isEmpty() || location.isEmpty()) {
+        return mapOf("ok" to false, "message" to "Usuario o contraseña de Xiaomi incorrectos.")
+      }
+
+      val c3 = (URL(location).openConnection() as HttpURLConnection).apply {
+        requestMethod = "GET"
+        instanceFollowRedirects = false
+        connectTimeout = 5000
+        readTimeout = 5000
+        setRequestProperty("User-Agent", ua)
+      }
+      c3.responseCode
+      val serviceToken = extractCookieValue(c3.headerFields, "serviceToken")
+      c3.disconnect()
+      if (serviceToken.isEmpty()) {
+        return mapOf("ok" to false, "message" to "No se pudo obtener sesión de Xiaomi Cloud.")
+      }
+
+      val devices = fetchAllXiaomiCloudDevices(userId, ssecurity, serviceToken, ua)
+      mapOf(
+        "ok" to true,
+        "response" to devices.toString(),
+        "message" to "¡Xiaomi conectado! Se importaron ${devices.length()} equipos listos para control Wi-Fi."
+      )
+    } catch (e: Exception) {
+      mapOf("ok" to false, "message" to "Error iniciando sesión en Xiaomi: ${e.message}")
+    }
+  }
+
+  private fun openSmartLifeAppIfInstalled(): Map<String, Any> {
+    val ctx = getContext()
+    val pm = ctx.packageManager
+    val mainHandler = Handler(Looper.getMainLooper())
+    for (pkg in listOf("com.tuya.smartlife", "com.tuya.smart")) {
+      val launch = pm.getLaunchIntentForPackage(pkg)?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      if (launch != null) {
+        mainHandler.post {
+          try { ctx.startActivity(launch) } catch (_: Exception) {}
+        }
+        return mapOf("ok" to true, "message" to "Abriendo Smart Life...")
+      }
+    }
+    return mapOf("ok" to false, "message" to "No se detectó la app Smart Life instalada en este celular.")
   }
 
   private fun isPackageInstalled(pm: PackageManager, pkg: String): Boolean {
@@ -2969,6 +4019,57 @@ class LanScannerModule : Module() {
 
     AsyncFunction("mideaAcCommandAsync") { ip: String, deviceIdStr: String, tokenHex: String, keyHex: String, powerOn: Boolean, tempC: Int, modeInt: Int ->
       executeMideaAcCommand(ip, deviceIdStr, tokenHex, keyHex, powerOn, tempC, modeInt)
+    }
+
+    AsyncFunction("mideaAcSmartCommandAsync") { ip: String, paramsJson: String ->
+      val p = JSONObject(paramsJson)
+      executeMideaAcCommand(
+        ip,
+        p.optString("deviceId", ""),
+        p.optString("token", ""),
+        p.optString("key", ""),
+        p.optBoolean("powerOn", true),
+        p.optInt("tempC", 24),
+        p.optInt("modeInt", 2),
+        p.optString("email", ""),
+        p.optString("password", "")
+      )
+    }
+
+    AsyncFunction("mideaAccountSyncAsync") { email: String, password: String ->
+      executeMideaAccountSync(email, password)
+    }
+
+    AsyncFunction("tuyaQrStartAsync") { userCode: String ->
+      executeTuyaQrStart(userCode)
+    }
+
+    AsyncFunction("tuyaQrPollAsync") { userCode: String, qrToken: String ->
+      executeTuyaQrPoll(userCode, qrToken)
+    }
+
+    AsyncFunction("tuyaSharingSyncAsync") { sessionJson: String ->
+      executeTuyaSharingSync(sessionJson)
+    }
+
+    AsyncFunction("tuyaSharingCommandAsync") { sessionJson: String, deviceId: String, commandsJsonArray: String ->
+      executeTuyaSharingCommand(sessionJson, deviceId, commandsJsonArray)
+    }
+
+    AsyncFunction("openSmartLifeAppAsync") {
+      openSmartLifeAppIfInstalled()
+    }
+
+    AsyncFunction("xiaomiQrStartAsync") {
+      executeXiaomiQrStart()
+    }
+
+    AsyncFunction("xiaomiQrPollAsync") { stateJson: String ->
+      executeXiaomiQrPoll(stateJson)
+    }
+
+    AsyncFunction("xiaomiPasswordSyncAsync") { email: String, password: String ->
+      executeXiaomiPasswordSync(email, password)
     }
 
     AsyncFunction("isGeminiAppInstalledAsync") {

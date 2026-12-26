@@ -370,7 +370,7 @@ export async function runLocalAndGeminiAppTurn(
   );
   if (nonControllableMatch) {
     return {
-      replyText: `Encontré "${nonControllableMatch.name}" (${nonControllableMatch.ip || 'Wi‑Fi'}), pero aún no tiene marca asignada. En la pestaña Red Wi‑Fi toca "Clave / Marca" en su tarjeta para configurarlo.`,
+      replyText: `Encontré "${nonControllableMatch.name}" (${nonControllableMatch.ip || 'Wi‑Fi'}). En la pestaña Red Wi‑Fi abre sus opciones para elegir qué marca de equipo es.`,
       executedActions: [],
     };
   }
@@ -378,13 +378,13 @@ export async function runLocalAndGeminiAppTurn(
   if (input.devices.length === 0) {
     return {
       replyText:
-        'Todavía no hay dispositivos escaneados. Ve a la pestaña Red Wi‑Fi y toca "Escanear y Detectar Controles".',
+        'Todavía no hay dispositivos en la lista. Ve a la pestaña Red Wi‑Fi y toca "Buscar Mis Equipos Wi‑Fi".',
       executedActions: [],
     };
   }
 
   return {
-    replyText: `No encontré un equipo con ese nombre para "${rawText}". Puedes renombrar o poner la clave de tus equipos tocando "Clave / Marca" en su tarjeta (ej. "TV Living", "Aire" o "Luz Dormitorio") y decirme "prendé la tele" o "apagá la luz".`,
+    replyText: `No encontré un equipo con ese nombre para "${rawText}". Puedes renombrar tus equipos (ej. "TV Living", "Aire" o "Luz Dormitorio") y decirme "prendé la tele" o "apagá la luz".`,
     executedActions: [],
   };
 }

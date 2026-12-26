@@ -81,6 +81,20 @@ declare class LanScannerNativeModule extends NativeModule<LanScannerModuleEvents
     tempC: number,
     modeInt: number
   ): Promise<NativeCommandResult>;
+  mideaAcSmartCommandAsync(ip: string, paramsJson: string): Promise<NativeCommandResult>;
+  mideaAccountSyncAsync(email: string, password: string): Promise<NativeCommandResult>;
+  tuyaQrStartAsync(userCode: string): Promise<NativeCommandResult>;
+  tuyaQrPollAsync(userCode: string, qrToken: string): Promise<NativeCommandResult>;
+  tuyaSharingSyncAsync(sessionJson: string): Promise<NativeCommandResult>;
+  tuyaSharingCommandAsync(
+    sessionJson: string,
+    deviceId: string,
+    commandsJsonArray: string
+  ): Promise<NativeCommandResult>;
+  openSmartLifeAppAsync(): Promise<NativeCommandResult>;
+  xiaomiQrStartAsync(): Promise<NativeCommandResult>;
+  xiaomiQrPollAsync(stateJson: string): Promise<NativeCommandResult>;
+  xiaomiPasswordSyncAsync(email: string, password: string): Promise<NativeCommandResult>;
 }
 
 export default requireOptionalNativeModule<LanScannerNativeModule>('LanScanner');

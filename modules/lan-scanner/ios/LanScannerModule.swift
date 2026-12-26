@@ -335,6 +335,46 @@ public class LanScannerModule: Module {
       return ["ok": false, "message": "Control TCP Midea disponible en Android."]
     }
 
+    AsyncFunction("mideaAcSmartCommandAsync") { (_: String, _: String) -> [String: Any] in
+      return ["ok": false, "message": "Control TCP Midea disponible en Android."]
+    }
+
+    AsyncFunction("mideaAccountSyncAsync") { (_: String, _: String) -> [String: Any] in
+      return ["ok": false, "message": "Sincronización Midea disponible en Android."]
+    }
+
+    AsyncFunction("tuyaQrStartAsync") { (_: String) -> [String: Any] in
+      return ["ok": false, "message": "Vinculación QR Smart Life disponible en Android."]
+    }
+
+    AsyncFunction("tuyaQrPollAsync") { (_: String, _: String) -> [String: Any] in
+      return ["ok": false, "message": "Vinculación QR Smart Life disponible en Android."]
+    }
+
+    AsyncFunction("tuyaSharingSyncAsync") { (_: String) -> [String: Any] in
+      return ["ok": false, "message": "Sincronización Smart Life disponible en Android."]
+    }
+
+    AsyncFunction("tuyaSharingCommandAsync") { (_: String, _: String, _: String) -> [String: Any] in
+      return ["ok": false, "message": "Control Smart Life disponible en Android."]
+    }
+
+    AsyncFunction("openSmartLifeAppAsync") { () -> [String: Any] in
+      return ["ok": false, "message": "Disponible en Android."]
+    }
+
+    AsyncFunction("xiaomiQrStartAsync") { () -> [String: Any] in
+      return ["ok": false, "message": "Vinculación Xiaomi disponible en Android."]
+    }
+
+    AsyncFunction("xiaomiQrPollAsync") { (_: String) -> [String: Any] in
+      return ["ok": false, "message": "Vinculación Xiaomi disponible en Android."]
+    }
+
+    AsyncFunction("xiaomiPasswordSyncAsync") { (_: String, _: String) -> [String: Any] in
+      return ["ok": false, "message": "Vinculación Xiaomi disponible en Android."]
+    }
+
     AsyncFunction("isGeminiAppInstalledAsync") { () -> Bool in
       var installed = false
       DispatchQueue.main.sync {

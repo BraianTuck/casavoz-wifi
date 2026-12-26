@@ -1,11 +1,13 @@
 import LanScannerModule from '../../modules/lan-scanner';
-import { AppSettings, DeviceCommand, SmartDevice } from '../types/devices';
+import { AccountBrandType, AppSettings, DeviceCategory, DeviceCommand, SmartDevice } from '../types/devices';
 
 export class MissingDeviceKeyError extends Error {
   readonly needsKeyModal = true;
-  constructor(message: string) {
+  readonly needsAccountBrand?: AccountBrandType;
+  constructor(message: string, accountBrand?: AccountBrandType) {
     super(message);
     this.name = 'MissingDeviceKeyError';
+    this.needsAccountBrand = accountBrand;
   }
 }
 
@@ -24,42 +26,53 @@ export function encodeBasicAuthHeader(user?: string, pass?: string): Record<stri
   return { Authorization: `Basic ${output}` };
 }
 
-export function deviceMissingCredentials(
+export function deviceRequiredBrandAccount(
   device: SmartDevice,
   settings?: AppSettings
-): string | null {
+): AccountBrandType | null {
   switch (device.protocol) {
     case 'tapo_lan': {
       const email = (device.tapoEmail || settings?.tapoEmail || '').trim();
       const pass = device.tapoPassword || settings?.tapoPassword || '';
-      return email && pass ? null : 'Cuenta Tapo (Email y Contraseña)';
+      return email && pass ? null : 'tapo';
     }
     case 'tuya_lan': {
-      const hasLocal =
-        Boolean(device.tuyaDeviceId?.trim()) &&
-        Boolean(device.tuyaLocalKey && device.tuyaLocalKey.trim().length === 16);
-      const hasCloud =
-        Boolean(device.tuyaDeviceId?.trim()) &&
-        Boolean(settings?.tuyaAccessId?.trim() && settings?.tuyaAccessSecret?.trim());
-      return hasLocal || hasCloud ? null : 'Device ID + Local Key (16 caracteres)';
+      const devId = (device.tuyaDeviceId || '').trim();
+      const hasLocal = Boolean(devId && device.tuyaLocalKey && device.tuyaLocalKey.trim().length === 16);
+      const hasSharing = Boolean(devId && settings?.tuyaSharingSession?.trim());
+      const hasCloud = Boolean(
+        devId && settings?.tuyaAccessId?.trim() && settings?.tuyaAccessSecret?.trim()
+      );
+      return hasLocal || hasSharing || hasCloud ? null : 'smartlife';
     }
     case 'miio_lan': {
       const tok = (device.miioToken || '').replace(/[^0-9a-fA-F]/g, '');
-      return tok.length === 32 ? null : 'Token Xiaomi (32 caracteres hex)';
+      return tok.length === 32 ? null : 'xiaomi';
     }
     case 'midea_ac': {
       if (device.needsPairing) {
         const tok = (device.mideaToken || '').replace(/[^0-9a-fA-F]/g, '');
         const key = (device.mideaKey || '').replace(/[^0-9a-fA-F]/g, '');
-        return tok.length === 128 && key.length === 64 ? null : 'Token y Key Midea V3';
+        const hasAccount = Boolean(settings?.mideaEmail?.trim() && settings?.mideaPassword);
+        return (tok.length === 128 && key.length === 64) || hasAccount ? null : 'midea';
       }
       return null;
     }
-    case 'lan_host':
-      return device.controllable ? 'Elegir Marca y Clave' : null;
     default:
       return null;
   }
+}
+
+export function deviceMissingCredentials(
+  device: SmartDevice,
+  settings?: AppSettings
+): string | null {
+  const brand = deviceRequiredBrandAccount(device, settings);
+  if (brand === 'smartlife') return 'Conectar cuenta Smart Life';
+  if (brand === 'tapo') return 'Conectar cuenta Tapo';
+  if (brand === 'xiaomi') return 'Conectar cuenta Xiaomi';
+  if (brand === 'midea') return 'Conectar cuenta Midea';
+  return null;
 }
 
 export async function fetchWithTimeout(
@@ -315,6 +328,454 @@ export async function fetchTuyaCloudKeys(
   }
 }
 
+export interface ImportedSmartLifeDevice {
+  id: string;
+  name: string;
+  localKey: string;
+  category: string;
+  productName?: string;
+  online: boolean;
+  ip?: string;
+  sub?: boolean;
+  homeName?: string;
+  isOn?: boolean;
+  switchCode?: string;
+}
+
+export interface ImportedXiaomiDevice {
+  did: string;
+  name: string;
+  token: string;
+  ip?: string;
+  mac?: string;
+  model?: string;
+  online?: boolean;
+  region?: string;
+}
+
+export interface ImportedMideaDevice {
+  id: string;
+  name: string;
+  online?: boolean;
+  token?: string;
+  key?: string;
+}
+
+function mapTuyaCategoryToCasaVoz(cat?: string, name?: string): DeviceCategory {
+  const c = (cat || '').toLowerCase();
+  const n = (name || '').toLowerCase();
+  if (['dj', 'dd', 'fwd', 'dc', 'xdd', 'fsd', 'tyndj', 'tgq', 'tgkg'].includes(c)) return 'light';
+  if (['kt', 'wk', 'qn', 'ktkzq'].includes(c)) return 'climate';
+  if (['fs', 'fskg'].includes(c)) return 'fan';
+  if (['cl', 'clkg'].includes(c)) return 'cover';
+  if (n.includes('luz') || n.includes('foco') || n.includes('lampara') || n.includes('lámpara') || n.includes('led')) {
+    return 'light';
+  }
+  if (n.includes('aire') || n.includes('clima')) return 'climate';
+  return 'switch';
+}
+
+function isPrivateIpv4Addr(ip?: string): boolean {
+  if (!ip) return false;
+  return /^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[0-1])\.)/.test(ip.trim());
+}
+
+export async function startSmartLifeQrLogin(
+  userCode: string
+): Promise<{ ok: boolean; qrToken: string; qrContent: string; message: string }> {
+  if (!LanScannerModule) {
+    return {
+      ok: false,
+      qrToken: '',
+      qrContent: '',
+      message: 'Instala y abre el APK en tu Android para vincular Smart Life con QR.',
+    };
+  }
+  const res = await LanScannerModule.tuyaQrStartAsync(userCode.trim());
+  return {
+    ok: res.ok,
+    qrToken: res.token || '',
+    qrContent: res.response || '',
+    message: res.message,
+  };
+}
+
+export async function pollSmartLifeQrLogin(
+  userCode: string,
+  qrToken: string
+): Promise<{
+  ok: boolean;
+  pending: boolean;
+  sessionJson: string;
+  accountName: string;
+  devices: ImportedSmartLifeDevice[];
+  message: string;
+}> {
+  if (!LanScannerModule) {
+    return {
+      ok: false,
+      pending: false,
+      sessionJson: '',
+      accountName: '',
+      devices: [],
+      message: 'Requiere el APK en Android.',
+    };
+  }
+  const res = await LanScannerModule.tuyaQrPollAsync(userCode.trim(), qrToken.trim());
+  if (!res.ok) {
+    return {
+      ok: false,
+      pending: res.token === 'PENDING',
+      sessionJson: '',
+      accountName: '',
+      devices: [],
+      message: res.message,
+    };
+  }
+  let devices: ImportedSmartLifeDevice[] = [];
+  let accountName = '';
+  try {
+    devices = JSON.parse(res.response || '[]');
+  } catch {
+    devices = [];
+  }
+  try {
+    const sess = JSON.parse(res.token || '{}');
+    accountName = sess.username || sess.uid || 'Smart Life';
+  } catch {
+    accountName = 'Smart Life';
+  }
+  return {
+    ok: true,
+    pending: false,
+    sessionJson: res.token || '',
+    accountName,
+    devices,
+    message: res.message,
+  };
+}
+
+export async function syncSmartLifeAccountDevices(
+  sessionJson: string
+): Promise<{
+  ok: boolean;
+  sessionJson: string;
+  devices: ImportedSmartLifeDevice[];
+  message: string;
+}> {
+  if (!LanScannerModule) {
+    return {
+      ok: false,
+      sessionJson,
+      devices: [],
+      message: 'Requiere el APK en Android.',
+    };
+  }
+  const res = await LanScannerModule.tuyaSharingSyncAsync(sessionJson);
+  let devices: ImportedSmartLifeDevice[] = [];
+  if (res.ok) {
+    try {
+      devices = JSON.parse(res.response || '[]');
+    } catch {
+      devices = [];
+    }
+  }
+  return {
+    ok: res.ok,
+    sessionJson: res.token || sessionJson,
+    devices,
+    message: res.message,
+  };
+}
+
+export async function openSmartLifeScannerApp(): Promise<{ ok: boolean; message: string }> {
+  if (!LanScannerModule) {
+    return { ok: false, message: 'Abre la app Smart Life en tu celular.' };
+  }
+  const res = await LanScannerModule.openSmartLifeAppAsync();
+  return { ok: res.ok, message: res.message };
+}
+
+export function mergeSmartLifeDevicesIntoList(
+  existing: SmartDevice[],
+  imported: ImportedSmartLifeDevice[]
+): SmartDevice[] {
+  if (imported.length === 0) return existing;
+  const next = existing.map((d) => ({ ...d }));
+  const unmatchedTuyaLanIdxs = next
+    .map((d, idx) => (d.protocol === 'tuya_lan' && !d.tuyaDeviceId ? idx : -1))
+    .filter((idx) => idx >= 0);
+
+  for (const imp of imported) {
+    const category = mapTuyaCategoryToCasaVoz(imp.category, imp.name || imp.productName);
+    const room =
+      category === 'climate'
+        ? 'Clima'
+        : category === 'light' || category === 'switch'
+        ? 'Luces y Enchufes'
+        : 'Casa';
+    const localIp = isPrivateIpv4Addr(imp.ip) ? imp.ip!.trim() : undefined;
+
+    let matchIdx = next.findIndex(
+      (d) =>
+        d.tuyaDeviceId === imp.id ||
+        d.id === `tuya_dev:${imp.id}` ||
+        (localIp && d.ip === localIp)
+    );
+    if (matchIdx < 0 && unmatchedTuyaLanIdxs.length === 1 && imported.length === 1) {
+      matchIdx = unmatchedTuyaLanIdxs[0];
+    }
+
+    if (matchIdx >= 0) {
+      const prev = next[matchIdx];
+      next[matchIdx] = {
+        ...prev,
+        name: prev.userCustomized ? prev.name : imp.name || prev.name,
+        category: prev.userCustomized ? prev.category : category,
+        room: prev.userCustomized ? prev.room : imp.homeName || prev.room || room,
+        protocol: 'tuya_lan',
+        ip: prev.ip || localIp,
+        tuyaDeviceId: imp.id,
+        tuyaLocalKey: imp.localKey || prev.tuyaLocalKey,
+        tuyaSwitchCode: imp.switchCode || prev.tuyaSwitchCode,
+        manufacturer: 'Smart Life / Tuya',
+        model: imp.productName || prev.model || 'Smart Life Wi‑Fi',
+        online: imp.online ?? prev.online,
+        isOn: imp.isOn ?? prev.isOn,
+        needsPairing: false,
+        controllable: true,
+      };
+    } else {
+      next.push({
+        id: `tuya_dev:${imp.id}`,
+        name: imp.name || 'Equipo Smart Life',
+        room: imp.homeName || room,
+        category,
+        protocol: 'tuya_lan',
+        ip: localIp,
+        port: 6668,
+        tuyaDeviceId: imp.id,
+        tuyaLocalKey: imp.localKey || undefined,
+        tuyaVersion: 'auto',
+        tuyaSwitchCode: imp.switchCode || undefined,
+        discoverySource: 'Cuenta Smart Life',
+        manufacturer: 'Smart Life / Tuya',
+        model: imp.productName || 'Smart Life Wi‑Fi',
+        online: imp.online !== false,
+        isOn: Boolean(imp.isOn),
+        needsPairing: false,
+        userCustomized: true,
+        controllable: true,
+      });
+    }
+  }
+  return next;
+}
+
+export async function startXiaomiQrLogin(): Promise<{
+  ok: boolean;
+  pollStateJson: string;
+  loginUrl: string;
+  message: string;
+}> {
+  if (!LanScannerModule) {
+    return {
+      ok: false,
+      pollStateJson: '',
+      loginUrl: '',
+      message: 'Instala el APK en tu Android para vincular Xiaomi Mi Home.',
+    };
+  }
+  const res = await LanScannerModule.xiaomiQrStartAsync();
+  return {
+    ok: res.ok,
+    pollStateJson: res.token || '',
+    loginUrl: res.response || '',
+    message: res.message,
+  };
+}
+
+export async function pollXiaomiQrLogin(pollStateJson: string): Promise<{
+  ok: boolean;
+  pending: boolean;
+  devices: ImportedXiaomiDevice[];
+  message: string;
+}> {
+  if (!LanScannerModule) {
+    return { ok: false, pending: false, devices: [], message: 'Requiere el APK en Android.' };
+  }
+  const res = await LanScannerModule.xiaomiQrPollAsync(pollStateJson);
+  if (!res.ok) {
+    return {
+      ok: false,
+      pending: res.token === 'PENDING',
+      devices: [],
+      message: res.message,
+    };
+  }
+  let devices: ImportedXiaomiDevice[] = [];
+  try {
+    devices = JSON.parse(res.response || '[]');
+  } catch {
+    devices = [];
+  }
+  return { ok: true, pending: false, devices, message: res.message };
+}
+
+export async function syncXiaomiPasswordDevices(
+  email: string,
+  password: string
+): Promise<{
+  ok: boolean;
+  suggestQr: boolean;
+  devices: ImportedXiaomiDevice[];
+  message: string;
+}> {
+  if (!LanScannerModule) {
+    return {
+      ok: false,
+      suggestQr: false,
+      devices: [],
+      message: 'Requiere el APK en Android.',
+    };
+  }
+  const res = await LanScannerModule.xiaomiPasswordSyncAsync(email.trim(), password);
+  if (!res.ok) {
+    return {
+      ok: false,
+      suggestQr: res.token === 'USE_QR',
+      devices: [],
+      message: res.message,
+    };
+  }
+  let devices: ImportedXiaomiDevice[] = [];
+  try {
+    devices = JSON.parse(res.response || '[]');
+  } catch {
+    devices = [];
+  }
+  return { ok: true, suggestQr: false, devices, message: res.message };
+}
+
+export function mergeXiaomiDevicesIntoList(
+  existing: SmartDevice[],
+  imported: ImportedXiaomiDevice[]
+): SmartDevice[] {
+  if (imported.length === 0) return existing;
+  const next = existing.map((d) => ({ ...d }));
+
+  for (const imp of imported) {
+    const cleanTok = (imp.token || '').replace(/[^0-9a-fA-F]/g, '');
+    if (cleanTok.length !== 32) continue;
+    const ip = isPrivateIpv4Addr(imp.ip) ? imp.ip!.trim() : undefined;
+    const cleanMac = imp.mac ? imp.mac.toUpperCase() : undefined;
+    const lowerModel = `${imp.model || ''} ${imp.name || ''}`.toLowerCase();
+    const category: DeviceCategory =
+      lowerModel.includes('light') || lowerModel.includes('bulb') || lowerModel.includes('lamp') || lowerModel.includes('yeelink')
+        ? 'light'
+        : lowerModel.includes('aircondition') || lowerModel.includes('acpartner')
+        ? 'climate'
+        : lowerModel.includes('fan')
+        ? 'fan'
+        : 'switch';
+
+    const matchIdx = next.findIndex(
+      (d) =>
+        d.id === `miio_dev:${imp.did}` ||
+        (ip && d.ip === ip) ||
+        (cleanMac && d.mac && d.mac.toUpperCase() === cleanMac)
+    );
+
+    if (matchIdx >= 0) {
+      const prev = next[matchIdx];
+      next[matchIdx] = {
+        ...prev,
+        name: prev.userCustomized ? prev.name : imp.name || prev.name,
+        category: prev.userCustomized ? prev.category : category,
+        protocol: prev.protocol === 'yeelight' ? 'yeelight' : 'miio_lan',
+        ip: prev.ip || ip,
+        mac: prev.mac || cleanMac,
+        miioToken: cleanTok,
+        manufacturer: 'Xiaomi',
+        model: imp.model || prev.model || 'Xiaomi Smart Wi‑Fi',
+        needsPairing: false,
+        controllable: true,
+      };
+    } else if (ip) {
+      next.push({
+        id: `miio_dev:${imp.did}`,
+        name: imp.name || 'Equipo Xiaomi',
+        room: category === 'climate' ? 'Clima' : 'Luces y Enchufes',
+        category,
+        protocol: 'miio_lan',
+        ip,
+        port: 54321,
+        mac: cleanMac,
+        miioToken: cleanTok,
+        discoverySource: 'Cuenta Xiaomi Mi Home',
+        manufacturer: 'Xiaomi',
+        model: imp.model || 'Xiaomi Smart Wi‑Fi',
+        online: imp.online !== false,
+        isOn: false,
+        needsPairing: false,
+        userCustomized: true,
+        controllable: true,
+      });
+    }
+  }
+  return next;
+}
+
+export async function syncMideaAccountDevices(
+  email: string,
+  password: string
+): Promise<{ ok: boolean; devices: ImportedMideaDevice[]; message: string }> {
+  if (!LanScannerModule) {
+    return { ok: false, devices: [], message: 'Requiere el APK en Android.' };
+  }
+  const res = await LanScannerModule.mideaAccountSyncAsync(email.trim(), password);
+  if (!res.ok) {
+    return { ok: false, devices: [], message: res.message };
+  }
+  let devices: ImportedMideaDevice[] = [];
+  try {
+    devices = JSON.parse(res.response || '[]');
+  } catch {
+    devices = [];
+  }
+  return { ok: true, devices, message: res.message };
+}
+
+export function mergeMideaDevicesIntoList(
+  existing: SmartDevice[],
+  imported: ImportedMideaDevice[]
+): SmartDevice[] {
+  if (imported.length === 0) return existing;
+  const next = existing.map((d) => ({ ...d }));
+  const mideaIdxs = next
+    .map((d, idx) => (d.protocol === 'midea_ac' ? idx : -1))
+    .filter((idx) => idx >= 0);
+
+  for (const imp of imported) {
+    let idx = next.findIndex((d) => d.protocol === 'midea_ac' && d.mideaDeviceId === imp.id);
+    if (idx < 0 && mideaIdxs.length === 1 && imported.length === 1) {
+      idx = mideaIdxs[0];
+    }
+    if (idx >= 0) {
+      const prev = next[idx];
+      next[idx] = {
+        ...prev,
+        name: prev.userCustomized ? prev.name : imp.name || prev.name,
+        mideaDeviceId: imp.id,
+        mideaToken: imp.token || prev.mideaToken,
+        mideaKey: imp.key || prev.mideaKey,
+        needsPairing: false,
+      };
+    }
+  }
+  return next;
+}
+
 const ROKU_APP_IDS: Record<string, string> = {
   netflix: '12',
   youtube: '837',
@@ -384,7 +845,12 @@ export async function executeDirectLanDriverCommand(
   device: SmartDevice,
   cmd: DeviceCommand,
   settings?: AppSettings
-): Promise<{ updatedPatch: Partial<SmartDevice>; summary: string; extraDevices?: SmartDevice[] }> {
+): Promise<{
+  updatedPatch: Partial<SmartDevice>;
+  summary: string;
+  extraDevices?: SmartDevice[];
+  updatedSharingSession?: string;
+}> {
   const ip = device.ip || device.bridgeIp;
 
   if (cmd.command === 'wake_on_lan') {
@@ -546,21 +1012,35 @@ export async function executeDirectLanDriverCommand(
     };
     const modeInt = modeMap[hvacMode] ?? 2;
 
-    const res = await LanScannerModule!.mideaAcCommandAsync(
+    const res = await LanScannerModule!.mideaAcSmartCommandAsync(
       ip,
-      device.mideaDeviceId || '0',
-      device.mideaToken || '',
-      device.mideaKey || '',
-      powerOn,
-      tempC,
-      modeInt
+      JSON.stringify({
+        deviceId: device.mideaDeviceId || '0',
+        token: device.mideaToken || '',
+        key: device.mideaKey || '',
+        powerOn,
+        tempC,
+        modeInt,
+        email: settings?.mideaEmail || '',
+        password: settings?.mideaPassword || '',
+      })
     );
 
     if (!res.ok) {
-      if (res.token === 'NEEDS_V3_KEY') {
-        throw new MissingDeviceKeyError(res.message);
+      if (res.token === 'NEEDS_MIDEA_ACCOUNT' || res.token === 'NEEDS_V3_KEY') {
+        throw new MissingDeviceKeyError(
+          'Inicia sesión 1 sola vez con tu cuenta de Midea / SmartHome / NetHome Plus para controlar este aire automáticamente.',
+          'midea'
+        );
       }
       throw new Error(res.message);
+    }
+
+    if (res.token && res.token.includes(':')) {
+      const [tok, key, resolvedId] = res.token.split(':');
+      if (tok && tok.length === 128) patch.mideaToken = tok;
+      if (key && key.length === 64) patch.mideaKey = key;
+      if (resolvedId && resolvedId !== '0') patch.mideaDeviceId = resolvedId;
     }
 
     patch.needsPairing = false;
@@ -576,7 +1056,8 @@ export async function executeDirectLanDriverCommand(
     const password = device.tapoPassword || settings?.tapoPassword || '';
     if (!email || !password) {
       throw new MissingDeviceKeyError(
-        `Ingresa tu Email y Contraseña de TP-Link Tapo para controlar ${device.name} dentro de CasaVoz.`
+        `Conecta tu cuenta de TP-Link Tapo (Email y Contraseña, una sola vez) para controlar ${device.name}.`,
+        'tapo'
       );
     }
     assertNativeApk(device.name);
@@ -621,18 +1102,21 @@ export async function executeDirectLanDriverCommand(
     };
   }
 
-  // 5. Smart Life / Tuya (Local TCP :6668 v3.1 / v3.3 / v3.4 / v3.5 + Direct Tuya IoT API inside CasaVoz)
+  // 5. Smart Life / Tuya (Local TCP :6668 v3.1-v3.5 + Smart Life Consumer QR Sharing Session)
   if (device.protocol === 'tuya_lan') {
     const devId = (device.tuyaDeviceId || '').trim();
     const localKey = (device.tuyaLocalKey || '').trim();
     const hasLocalKey = Boolean(devId && localKey.length === 16);
+    const sharingSession = (settings?.tuyaSharingSession || '').trim();
+    const hasSharing = Boolean(devId && sharingSession);
     const hasCloudApi = Boolean(
       devId && settings?.tuyaAccessId?.trim() && settings?.tuyaAccessSecret?.trim()
     );
 
-    if (!hasLocalKey && !hasCloudApi) {
+    if (!hasLocalKey && !hasSharing && !hasCloudApi) {
       throw new MissingDeviceKeyError(
-        `Configura el Device ID y la Local Key (16 caracteres) de ${device.name} para manejarlo en CasaVoz.`
+        `Vincula tu cuenta de Smart Life una sola vez (con QR, como en Alexa) para controlar ${device.name} directo en CasaVoz.`,
+        'smartlife'
       );
     }
     assertNativeApk(device.name);
@@ -647,7 +1131,7 @@ export async function executeDirectLanDriverCommand(
       const scaled1000 = Math.max(10, Math.min(1000, pct * 10));
       dps = { '20': true, '22': scaled1000 };
       cloudCommands = [
-        { code: 'switch_led', value: true },
+        { code: device.tuyaSwitchCode || 'switch_led', value: true },
         { code: 'bright_value_v2', value: scaled1000 },
       ];
       patch.isOn = true;
@@ -662,7 +1146,7 @@ export async function executeDirectLanDriverCommand(
       const vHex = Math.round(vPct * 10).toString(16).padStart(4, '0');
       dps = { '20': true, '21': 'colour', '24': `${hHex}${sHex}${vHex}` };
       cloudCommands = [
-        { code: 'switch_led', value: true },
+        { code: device.tuyaSwitchCode || 'switch_led', value: true },
         { code: 'work_mode', value: 'colour' },
         { code: 'colour_data_v2', value: { h: hDeg, s: Math.round(sPct * 10), v: Math.round(vPct * 10) } },
       ];
@@ -673,7 +1157,7 @@ export async function executeDirectLanDriverCommand(
       const temp = Math.max(16, Math.min(30, Math.round(cmd.numericValue ?? 23)));
       dps = { '1': true, '2': temp };
       cloudCommands = [
-        { code: 'switch', value: true },
+        { code: device.tuyaSwitchCode || 'switch', value: true },
         { code: 'temp_set', value: temp },
       ];
       patch.isOn = true;
@@ -689,9 +1173,9 @@ export async function executeDirectLanDriverCommand(
       } else {
         dps = { '1': targetOn };
       }
-      cloudCommands = [
-        { code: device.category === 'light' ? 'switch_led' : 'switch_1', value: targetOn },
-      ];
+      const preferredCode =
+        device.tuyaSwitchCode || (device.category === 'light' ? 'switch_led' : 'switch_1');
+      cloudCommands = [{ code: preferredCode, value: targetOn }];
       patch.isOn = targetOn;
       label = targetOn ? 'encendido' : 'apagado';
     }
@@ -716,8 +1200,48 @@ export async function executeDirectLanDriverCommand(
           summary: `${device.name}: ${label} vía Wi‑Fi local`,
         };
       }
-      if (!hasCloudApi) {
+      if (!hasSharing && !hasCloudApi) {
         throw new Error(localRes.message);
+      }
+    }
+
+    if (hasSharing) {
+      let activeSession = sharingSession;
+      let shareRes = await LanScannerModule!.tuyaSharingCommandAsync(
+        activeSession,
+        devId,
+        JSON.stringify(cloudCommands)
+      );
+      if (shareRes.token && shareRes.token.startsWith('{')) {
+        activeSession = shareRes.token;
+      }
+      if (!shareRes.ok && (cmd.command === 'turn_on' || cmd.command === 'turn_off' || cmd.command === 'toggle')) {
+        const targetOn = Boolean(patch.isOn);
+        for (const altCode of ['switch_1', 'switch_led', 'switch', 'Power']) {
+          if (altCode === cloudCommands[0]?.code) continue;
+          shareRes = await LanScannerModule!.tuyaSharingCommandAsync(
+            activeSession,
+            devId,
+            JSON.stringify([{ code: altCode, value: targetOn }])
+          );
+          if (shareRes.token && shareRes.token.startsWith('{')) {
+            activeSession = shareRes.token;
+          }
+          if (shareRes.ok) {
+            patch.tuyaSwitchCode = altCode;
+            break;
+          }
+        }
+      }
+      if (shareRes.ok) {
+        return {
+          updatedPatch: patch,
+          summary: `${device.name}: ${label}`,
+          updatedSharingSession: activeSession !== sharingSession ? activeSession : undefined,
+        };
+      }
+      if (!hasCloudApi) {
+        throw new Error(shareRes.message);
       }
     }
 
@@ -748,12 +1272,13 @@ export async function executeDirectLanDriverCommand(
     }
   }
 
-  // 6. Xiaomi Mi Home (UDP :54321 miIO with 32-hex Token)
+  // 6. Xiaomi Mi Home (UDP :54321 miIO with auto-synced Token)
   if (device.protocol === 'miio_lan') {
     const cleanToken = (device.miioToken || '').replace(/[^0-9a-fA-F]/g, '');
     if (cleanToken.length !== 32) {
       throw new MissingDeviceKeyError(
-        `Ingresa el Token Xiaomi Mi Home (32 caracteres hex) de ${device.name}.`
+        `Vincula tu cuenta de Xiaomi Mi Home una sola vez para controlar ${device.name} por Wi‑Fi.`,
+        'xiaomi'
       );
     }
     assertNativeApk(device.name);
@@ -1833,8 +2358,19 @@ export async function executeDirectLanDriverCommand(
     };
   }
 
-  // 25. Unclassified LAN host or Broadlink: prompt user inside CasaVoz to choose brand & enter key
+  // 25. Unclassified LAN host: try Wake-on-LAN if turning on with MAC, and open friendly brand selector
+  if (
+    (cmd.command === 'turn_on' || (cmd.command === 'toggle' && !device.isOn)) &&
+    device.mac &&
+    LanScannerModule
+  ) {
+    try {
+      await LanScannerModule.sendWakeOnLanAsync(device.mac, getBroadcastForIp(ip));
+    } catch {
+      // ignore WoL probe error
+    }
+  }
   throw new MissingDeviceKeyError(
-    `Elige la marca de "${device.name}" (${ip || 'Wi‑Fi'}) y configura su clave para manejarlo directo en CasaVoz.`
+    `Elige qué equipo es "${device.name}" (${ip || 'Wi‑Fi'}): TV, Aire, Luz WiZ, Smart Life o Tapo.`
   );
 }

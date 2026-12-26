@@ -1204,18 +1204,25 @@ export function mergeScannedWithSavedDevices(
 ): SmartDevice[] {
   const savedById = new Map<string, SmartDevice>();
   const savedByIp = new Map<string, SmartDevice>();
+  const savedByTuyaId = new Map<string, SmartDevice>();
 
   for (const s of saved) {
     savedById.set(s.id, s);
     if (s.ip && s.protocol !== 'hue') {
       savedByIp.set(s.ip, s);
     }
+    if (s.tuyaDeviceId) {
+      savedByTuyaId.set(s.tuyaDeviceId, s);
+    }
   }
 
   const mergedMap = new Map<string, SmartDevice>();
 
   for (const fresh of scanned) {
-    const prev = savedById.get(fresh.id) || (fresh.ip ? savedByIp.get(fresh.ip) : undefined);
+    const prev =
+      savedById.get(fresh.id) ||
+      (fresh.tuyaDeviceId ? savedByTuyaId.get(fresh.tuyaDeviceId) : undefined) ||
+      (fresh.ip ? savedByIp.get(fresh.ip) : undefined);
     if (!prev) {
       mergedMap.set(fresh.id, fresh);
       continue;
@@ -1233,6 +1240,7 @@ export function mergeScannedWithSavedDevices(
       authToken: prev.authToken || fresh.authToken,
       tuyaDeviceId: prev.tuyaDeviceId || fresh.tuyaDeviceId,
       tuyaLocalKey: prev.tuyaLocalKey || fresh.tuyaLocalKey,
+      tuyaSwitchCode: prev.tuyaSwitchCode || fresh.tuyaSwitchCode,
       tuyaVersion:
         prev.tuyaVersion && prev.tuyaVersion !== 'auto'
           ? prev.tuyaVersion
@@ -1257,12 +1265,21 @@ export function mergeScannedWithSavedDevices(
   }
 
   for (const prev of saved) {
-    if (prev.protocol === 'hue' || prev.id.startsWith('manual_') || prev.userCustomized) {
+    if (
+      prev.protocol === 'hue' ||
+      prev.id.startsWith('manual_') ||
+      prev.id.startsWith('tuya_dev:') ||
+      prev.id.startsWith('miio_dev:') ||
+      prev.userCustomized
+    ) {
       const alreadyByIp =
         prev.protocol !== 'hue' &&
         prev.ip &&
         Array.from(mergedMap.values()).some((m) => m.ip === prev.ip && m.protocol !== 'hue');
-      if (!mergedMap.has(prev.id) && !alreadyByIp) {
+      const alreadyByTuya =
+        prev.tuyaDeviceId &&
+        Array.from(mergedMap.values()).some((m) => m.tuyaDeviceId === prev.tuyaDeviceId);
+      if (!mergedMap.has(prev.id) && !alreadyByIp && !alreadyByTuya) {
         mergedMap.set(prev.id, prev);
       }
     }
@@ -1483,6 +1500,11 @@ export async function executeDirectWifiCommand(
   device: SmartDevice,
   cmd: DeviceCommand,
   settings?: AppSettings
-): Promise<{ updatedPatch: Partial<SmartDevice>; summary: string; extraDevices?: SmartDevice[] }> {
+): Promise<{
+  updatedPatch: Partial<SmartDevice>;
+  summary: string;
+  extraDevices?: SmartDevice[];
+  updatedSharingSession?: string;
+}> {
   return executeDirectLanDriverCommand(device, cmd, settings);
 }

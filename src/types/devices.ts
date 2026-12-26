@@ -70,6 +70,7 @@ export interface SmartDevice {
   tuyaLocalKey?: string;
   tuyaVersion?: 'auto' | '3.1' | '3.3' | '3.4' | '3.5';
   tuyaDpId?: string;
+  tuyaSwitchCode?: string;
   tapoEmail?: string;
   tapoPassword?: string;
   miioToken?: string;
@@ -104,6 +105,8 @@ export interface SmartDevice {
   latencyMs?: number;
   controllable: boolean;
 }
+
+export type AccountBrandType = 'smartlife' | 'tapo' | 'xiaomi' | 'midea';
 
 export type CommandType =
   | 'turn_on'
@@ -145,6 +148,7 @@ export interface ExecutedActionLog {
   summary: string;
   success: boolean;
   needsKeyModal?: boolean;
+  needsAccountBrand?: AccountBrandType;
 }
 
 export interface ChatMessage {
@@ -163,9 +167,17 @@ export interface AppSettings {
   haToken: string;
   tapoEmail: string;
   tapoPassword: string;
+  tuyaUserCode: string;
+  tuyaSharingSession: string;
+  tuyaAccountName: string;
   tuyaAccessId: string;
   tuyaAccessSecret: string;
   tuyaRegion: TuyaCloudRegion;
+  xiaomiEmail: string;
+  xiaomiPassword: string;
+  xiaomiLinkedCount: number;
+  mideaEmail: string;
+  mideaPassword: string;
   subnetPrefix: string;
   ttsEnabled: boolean;
   assistantName: string;

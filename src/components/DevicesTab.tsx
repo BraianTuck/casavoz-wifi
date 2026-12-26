@@ -13,6 +13,7 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import {
+  AccountBrandType,
   AppSettings,
   DeviceCommand,
   DeviceProtocol,
@@ -34,25 +35,24 @@ interface DevicesTabProps {
   onProbeSingleIp: (ip: string) => Promise<{ ok: boolean; message: string; canForceAddIp?: string }>;
   onForceAddManualDevice: (ip: string, name: string, protocol: DeviceProtocol) => void;
   onUpdateDevice: (updated: SmartDevice) => void;
-  onSaveGlobalTapo: (email: string, password: string) => void;
+  onOpenBrandAccount: (brand: AccountBrandType) => void;
   onDeleteDevice: (deviceId: string) => void;
   onSelectHaHubIp: (ip: string) => void;
 }
 
 const MANUAL_FORCE_OPTIONS: Array<{ label: string; protocol: DeviceProtocol; prefix: string }> = [
-  { label: '+ Smart Life/Tuya', protocol: 'tuya_lan', prefix: 'Luz Smart Life' },
-  { label: '+ TP-Link Tapo', protocol: 'tapo_lan', prefix: 'Luz Tapo' },
   { label: '+ Aire Panavox/Gree', protocol: 'gree_ac', prefix: 'Aire Acondicionado' },
   { label: '+ Aire Midea', protocol: 'midea_ac', prefix: 'Aire Acondicionado' },
   { label: '+ Foco WiZ', protocol: 'wiz_lan', prefix: 'Luz WiZ' },
+  { label: '+ Smart Life/Tuya', protocol: 'tuya_lan', prefix: 'Luz Smart Life' },
+  { label: '+ TP-Link Tapo', protocol: 'tapo_lan', prefix: 'Luz Tapo' },
   { label: '+ TP-Link Kasa', protocol: 'kasa_lan', prefix: 'Enchufe Kasa' },
-  { label: '+ Xiaomi Mi Home', protocol: 'miio_lan', prefix: 'Xiaomi Smart' },
-  { label: '+ Yeelight', protocol: 'yeelight', prefix: 'Luz Yeelight' },
+  { label: '+ Xiaomi / Yeelight', protocol: 'yeelight', prefix: 'Luz Yeelight' },
   { label: '+ TV Samsung', protocol: 'samsung_tv', prefix: 'Samsung TV' },
   { label: '+ TV LG WebOS', protocol: 'lg_webos', prefix: 'LG TV' },
-  { label: '+ TV Sony Bravia', protocol: 'sony_bravia', prefix: 'Sony TV' },
   { label: '+ TV Panavox/Cast', protocol: 'chromecast', prefix: 'Smart TV' },
   { label: '+ Roku TV', protocol: 'roku', prefix: 'Roku TV' },
+  { label: '+ TV Sony Bravia', protocol: 'sony_bravia', prefix: 'Sony TV' },
   { label: '+ Shelly', protocol: 'shelly', prefix: 'Shelly' },
 ];
 
@@ -66,7 +66,7 @@ export const DevicesTab: React.FC<DevicesTabProps> = ({
   onProbeSingleIp,
   onForceAddManualDevice,
   onUpdateDevice,
-  onSaveGlobalTapo,
+  onOpenBrandAccount,
   onDeleteDevice,
   onSelectHaHubIp,
 }) => {
@@ -120,7 +120,9 @@ export const DevicesTab: React.FC<DevicesTabProps> = ({
           ok: first.success,
           text: first.summary,
         });
-        if (first.needsKeyModal) {
+        if (first.needsAccountBrand) {
+          onOpenBrandAccount(first.needsAccountBrand);
+        } else if (first.needsKeyModal) {
           const targetDev = devices.find((d) => d.id === cmd.deviceId);
           if (targetDev) {
             setEditingDevice(targetDev);
@@ -157,6 +159,10 @@ export const DevicesTab: React.FC<DevicesTabProps> = ({
     }
   };
 
+  const smartLifeOk = Boolean(settings.tuyaSharingSession);
+  const tapoOk = Boolean(settings.tapoEmail && settings.tapoPassword);
+  const xiaomiOk = settings.xiaomiLinkedCount > 0;
+
   return (
     <View style={styles.container}>
       {/* Cloud Web Preview Warning + Direct 1-Click Android APK Download */}
@@ -165,12 +171,12 @@ export const DevicesTab: React.FC<DevicesTabProps> = ({
           <View style={styles.webWarningRow}>
             <Ionicons name="phone-portrait-outline" size={20} color={Palette.amber} />
             <Text style={styles.webWarningTitle}>
-              Vista Previa en la Nube (descarga el APK actualizado para controlar tu Wi‑Fi real)
+              Vista Previa en la Nube (descarga el APK v1.5 para controlar tu Wi‑Fi real)
             </Text>
           </View>
           <Text style={styles.webWarningDesc}>
-            Para detectar y prender/apagar tus TVs, luces y enchufes reales, instala el APK en tu
-            celular conectado al Wi‑Fi de tu casa:
+            Para detectar y prender/apagar tus TVs, aires, luces y enchufes apenas abres la app,
+            instala el APK en tu celular conectado al Wi‑Fi de tu casa:
           </Text>
           <Pressable
             id="download-android-apk-button"
@@ -190,15 +196,15 @@ export const DevicesTab: React.FC<DevicesTabProps> = ({
             <Ionicons name="wifi" size={22} color={Palette.emerald} />
           </View>
           <View style={{ flex: 1 }}>
-            <Text style={styles.radarTitle}>Wi‑Fi {scanProgress.subnetPrefix}.0/24</Text>
+            <Text style={styles.radarTitle}>Mi Casa Wi‑Fi ({scanProgress.subnetPrefix}.0/24)</Text>
             <Text style={styles.radarMeta}>
-              IP: {scanProgress.localIp || 'Detectando...'} · {controllableCount} controlables de{' '}
-              {devices.length}
+              IP: {scanProgress.localIp || 'Detectando...'} · {controllableCount} listos para
+              controlar
             </Text>
           </View>
           <View style={styles.countBox}>
             <Text style={styles.countNumber}>{devices.length}</Text>
-            <Text style={styles.countLabel}>En Red</Text>
+            <Text style={styles.countLabel}>Equipos</Text>
           </View>
         </View>
 
@@ -208,8 +214,8 @@ export const DevicesTab: React.FC<DevicesTabProps> = ({
               <View style={[styles.progressFill, { width: `${progressPct}%` }]} />
             </View>
             <Text style={styles.progressCaption}>
-              Barrido Wi‑Fi: {scanProgress.scannedCount}/{scanProgress.totalCount} IPs · Detectados:{' '}
-              {scanProgress.foundCount}
+              Buscando en tu Wi‑Fi: {scanProgress.scannedCount}/{scanProgress.totalCount} ·
+              Encontrados: {scanProgress.foundCount}
             </Text>
           </View>
         )}
@@ -231,7 +237,7 @@ export const DevicesTab: React.FC<DevicesTabProps> = ({
               <Ionicons name="scan-outline" size={17} color="#111315" />
             )}
             <Text style={styles.scanBtnText}>
-              {scanProgress.scanning ? 'Escaneando Wi‑Fi...' : 'Escanear y Detectar Controles'}
+              {scanProgress.scanning ? 'Buscando equipos Wi‑Fi...' : 'Buscar Mis Equipos Wi‑Fi'}
             </Text>
           </Pressable>
 
@@ -246,6 +252,51 @@ export const DevicesTab: React.FC<DevicesTabProps> = ({
           >
             <Ionicons name="add" size={18} color={Palette.textPrimary} />
             <Text style={styles.addIpText}>IP</Text>
+          </Pressable>
+        </View>
+
+        {/* Quick 1-Tap Brand Account Linking Strip (like Alexa) */}
+        <View style={styles.brandQuickRow}>
+          <Pressable
+            onPress={() => onOpenBrandAccount('smartlife')}
+            style={[styles.brandQuickChip, smartLifeOk && styles.brandQuickChipOk]}
+          >
+            <Ionicons
+              name={smartLifeOk ? 'checkmark-circle' : 'add-circle-outline'}
+              size={14}
+              color={smartLifeOk ? Palette.emerald : Palette.amber}
+            />
+            <Text style={[styles.brandQuickText, smartLifeOk && { color: Palette.emerald }]}>
+              Smart Life
+            </Text>
+          </Pressable>
+
+          <Pressable
+            onPress={() => onOpenBrandAccount('tapo')}
+            style={[styles.brandQuickChip, tapoOk && styles.brandQuickChipOk]}
+          >
+            <Ionicons
+              name={tapoOk ? 'checkmark-circle' : 'add-circle-outline'}
+              size={14}
+              color={tapoOk ? Palette.emerald : Palette.amber}
+            />
+            <Text style={[styles.brandQuickText, tapoOk && { color: Palette.emerald }]}>
+              Tapo
+            </Text>
+          </Pressable>
+
+          <Pressable
+            onPress={() => onOpenBrandAccount('xiaomi')}
+            style={[styles.brandQuickChip, xiaomiOk && styles.brandQuickChipOk]}
+          >
+            <Ionicons
+              name={xiaomiOk ? 'checkmark-circle' : 'add-circle-outline'}
+              size={14}
+              color={xiaomiOk ? Palette.emerald : Palette.amber}
+            />
+            <Text style={[styles.brandQuickText, xiaomiOk && { color: Palette.emerald }]}>
+              Xiaomi
+            </Text>
           </Pressable>
         </View>
       </View>
@@ -311,12 +362,12 @@ export const DevicesTab: React.FC<DevicesTabProps> = ({
         {filteredDevices.length === 0 ? (
           <View style={styles.emptyBox}>
             <Ionicons name="power-outline" size={40} color={Palette.amber} />
-            <Text style={styles.emptyTitle}>Escanea tu Wi‑Fi para manejar todo en CasaVoz</Text>
+            <Text style={styles.emptyTitle}>Tus equipos Wi‑Fi listos para Prender y Apagar</Text>
             <Text style={styles.emptySub}>
-              Control 100% dentro de esta app con claves locales para Smart Life/Tuya (v3.1-v3.5),
-              TP-Link Tapo, Xiaomi Mi Home, aires Panavox/Gree y Midea, focos WiZ, Kasa, Shelly,
-              Sonoff/Tasmota, WLED, Hue y TVs Samsung, LG, Sony, Roku y Chromecast
-              {haConfigured ? ' + tu Home Assistant.' : '.'}
+              Toca &ldquo;Buscar Mis Equipos Wi‑Fi&rdquo; arriba: tus TVs, aires Panavox/Gree o
+              Midea y luces WiZ, Kasa, Yeelight o Shelly aparecerán listos para usar. Si usas Smart
+              Life, Tapo o Xiaomi, toca su botón arriba una sola vez como en Alexa
+              {haConfigured ? ' (Home Assistant conectado).' : '.'}
             </Text>
           </View>
         ) : (
@@ -328,20 +379,21 @@ export const DevicesTab: React.FC<DevicesTabProps> = ({
               busy={busyDeviceId === dev.id}
               onCommand={handleCardCommand}
               onEditDevice={(d) => setEditingDevice(d)}
+              onOpenBrandAccount={onOpenBrandAccount}
               onUseHaHubIp={onSelectHaHubIp}
             />
           ))
         )}
       </ScrollView>
 
-      {/* Device Configuration, Key & Brand Selector Modal */}
+      {/* Simplified Device Edit & Brand Selector Modal */}
       <DeviceConfigModal
         device={editingDevice}
         settings={settings}
         visible={Boolean(editingDevice)}
         onClose={() => setEditingDevice(null)}
         onSave={onUpdateDevice}
-        onSaveGlobalTapo={onSaveGlobalTapo}
+        onOpenBrandAccount={onOpenBrandAccount}
         onPairDevice={(d) => {
           onUpdateDevice(d);
           handleCardCommand({ deviceId: d.id, command: 'pair' });
@@ -583,14 +635,32 @@ const styles = StyleSheet.create({
     fontSize: 13,
     fontWeight: '600',
   },
-  geminiShareIconBtn: {
-    width: 40,
+  brandQuickRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    marginTop: 10,
+  },
+  brandQuickChip: {
+    flex: 1,
+    flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: Palette.skySoft,
-    borderRadius: 11,
+    gap: 5,
+    paddingVertical: 7,
+    borderRadius: 9,
+    backgroundColor: Palette.bgCard,
     borderWidth: 1,
-    borderColor: Palette.sky,
+    borderColor: Palette.borderSubtle,
+  },
+  brandQuickChipOk: {
+    backgroundColor: Palette.emeraldSoft,
+    borderColor: Palette.emerald,
+  },
+  brandQuickText: {
+    color: Palette.textSecondary,
+    fontSize: 11,
+    fontWeight: '700',
   },
   feedbackBanner: {
     flexDirection: 'row',

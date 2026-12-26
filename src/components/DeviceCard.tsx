@@ -8,9 +8,15 @@ import {
   View,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import { AppSettings, DeviceCategory, DeviceCommand, SmartDevice } from '../types/devices';
+import {
+  AccountBrandType,
+  AppSettings,
+  DeviceCategory,
+  DeviceCommand,
+  SmartDevice,
+} from '../types/devices';
 import { Palette } from '../theme/colors';
-import { deviceMissingCredentials } from '../services/directControlDrivers';
+import { deviceRequiredBrandAccount } from '../services/directControlDrivers';
 
 interface DeviceCardProps {
   device: SmartDevice;
@@ -18,6 +24,7 @@ interface DeviceCardProps {
   busy?: boolean;
   onCommand: (cmd: DeviceCommand) => void;
   onEditDevice: (device: SmartDevice) => void;
+  onOpenBrandAccount?: (brand: AccountBrandType) => void;
   onUseHaHubIp?: (ip: string) => void;
 }
 
@@ -123,11 +130,12 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
   busy = false,
   onCommand,
   onEditDevice,
+  onOpenBrandAccount,
   onUseHaHubIp,
 }) => {
   const [expanded, setExpanded] = useState(false);
   const accent = getAccentForDevice(device);
-  const missingKeyLabel = deviceMissingCredentials(device, settings);
+  const requiredBrand = deviceRequiredBrandAccount(device, settings);
 
   const isHaHub = device.id.startsWith('ha_hub:') && Boolean(device.ip);
   const isHueBridge = device.protocol === 'hue_bridge';
@@ -144,10 +152,6 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
   const handlePrimaryAction = () => {
     if (isHueBridge) {
       onCommand({ deviceId: device.id, command: 'pair' });
-      return;
-    }
-    if (missingKeyLabel) {
-      onEditDevice(device);
       return;
     }
     if (!device.controllable) {
@@ -186,16 +190,23 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
                 color={Palette.textMuted}
               />
             </View>
-            <Text
-              style={[styles.subtitle, missingKeyLabel ? { color: Palette.amber } : null]}
-              numberOfLines={1}
-            >
-              {missingKeyLabel ? `Requiere clave: ${missingKeyLabel}` : getSubtitle(device)}
+            <Text style={styles.subtitle} numberOfLines={1}>
+              {getSubtitle(device)}
             </Text>
             <View style={styles.metaRow}>
               <View style={styles.roomBadge}>
                 <Text style={styles.roomText}>{device.discoverySource || device.room}</Text>
               </View>
+              {requiredBrand && onOpenBrandAccount ? (
+                <Pressable
+                  onPress={() => onOpenBrandAccount(requiredBrand)}
+                  style={[styles.roomBadge, { backgroundColor: Palette.amberSoft }]}
+                >
+                  <Text style={[styles.roomText, { color: Palette.amber, fontWeight: '700' }]}>
+                    Vincular cuenta (1 vez)
+                  </Text>
+                </Pressable>
+              ) : null}
               {device.ip ? (
                 <Text style={styles.ipText}>
                   {device.ip}
@@ -235,8 +246,6 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
                 styles.powerBtn,
                 device.category === 'scene'
                   ? styles.sceneBtn
-                  : missingKeyLabel
-                  ? styles.keyRequiredPowerBtn
                   : device.isOn
                   ? styles.powerBtnOn
                   : styles.powerBtnOff,
@@ -250,8 +259,6 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
                 />
               ) : device.category === 'scene' ? (
                 <Text style={styles.sceneBtnText}>Activar</Text>
-              ) : missingKeyLabel ? (
-                <Ionicons name="key-outline" size={19} color={Palette.amber} />
               ) : (
                 <Ionicons
                   name="power"
@@ -268,48 +275,29 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
         )}
       </View>
 
-      {/* Direct Quick Prender / Apagar / Clave Strip right on controllable cards! */}
+      {/* Direct Quick Prender / Apagar Strip ALWAYS visible on controllable cards! */}
       {device.controllable &&
         device.category !== 'scene' &&
         device.category !== 'sensor' &&
         !isHueBridge && (
           <View style={styles.quickActionStrip}>
-            {missingKeyLabel ? (
-              <Pressable
-                onPress={() => onEditDevice(device)}
-                style={({ pressed }) => [styles.quickKeyBtn, pressed && { opacity: 0.85 }]}
-              >
-                <Ionicons name="key" size={14} color="#111315" />
-                <Text style={styles.quickKeyText}>Configurar Clave para Prender / Apagar</Text>
-              </Pressable>
-            ) : (
-              <>
-                <Pressable
-                  disabled={busy}
-                  onPress={() => onCommand({ deviceId: device.id, command: 'turn_on' })}
-                  style={({ pressed }) => [styles.quickOnBtn, pressed && { opacity: 0.8 }]}
-                >
-                  <Ionicons name="power" size={14} color="#111315" />
-                  <Text style={styles.quickOnText}>Prender</Text>
-                </Pressable>
+            <Pressable
+              disabled={busy}
+              onPress={() => onCommand({ deviceId: device.id, command: 'turn_on' })}
+              style={({ pressed }) => [styles.quickOnBtn, pressed && { opacity: 0.8 }]}
+            >
+              <Ionicons name="power" size={14} color="#111315" />
+              <Text style={styles.quickOnText}>Prender</Text>
+            </Pressable>
 
-                <Pressable
-                  disabled={busy}
-                  onPress={() => onCommand({ deviceId: device.id, command: 'turn_off' })}
-                  style={({ pressed }) => [styles.quickOffBtn, pressed && { opacity: 0.8 }]}
-                >
-                  <Ionicons name="power-outline" size={14} color={Palette.textPrimary} />
-                  <Text style={styles.quickOffText}>Apagar</Text>
-                </Pressable>
-
-                <Pressable
-                  onPress={() => onEditDevice(device)}
-                  style={styles.moreControlsBtn}
-                >
-                  <Ionicons name="key-outline" size={15} color={Palette.amber} />
-                </Pressable>
-              </>
-            )}
+            <Pressable
+              disabled={busy}
+              onPress={() => onCommand({ deviceId: device.id, command: 'turn_off' })}
+              style={({ pressed }) => [styles.quickOffBtn, pressed && { opacity: 0.8 }]}
+            >
+              <Ionicons name="power-outline" size={14} color={Palette.textPrimary} />
+              <Text style={styles.quickOffText}>Apagar</Text>
+            </Pressable>
 
             <Pressable
               onPress={() => setExpanded((prev) => !prev)}
@@ -608,9 +596,9 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
           {/* Footer Utilities: Key / Brand / Rename, Wake-on-LAN, Web Admin */}
           <View style={styles.utilityRow}>
             <Pressable onPress={() => onEditDevice(device)} style={styles.utilityBtn}>
-              <Ionicons name="key-outline" size={15} color={Palette.amber} />
+              <Ionicons name="create-outline" size={15} color={Palette.amber} />
               <Text style={[styles.utilityText, { color: Palette.amber }]}>
-                Clave / Marca / Nombre
+                Editar Nombre o Marca
               </Text>
             </Pressable>
 
