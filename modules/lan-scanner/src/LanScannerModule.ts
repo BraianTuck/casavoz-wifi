@@ -48,6 +48,39 @@ declare class LanScannerNativeModule extends NativeModule<LanScannerModuleEvents
     dpsJson: string,
     version: string
   ): Promise<NativeCommandResult>;
+  tuyaFetchCloudKeysAsync(
+    accessId: string,
+    accessSecret: string,
+    region: string
+  ): Promise<NativeCommandResult>;
+  tuyaCloudCommandAsync(
+    accessId: string,
+    accessSecret: string,
+    region: string,
+    deviceId: string,
+    commandsJsonArray: string
+  ): Promise<NativeCommandResult>;
+  tapoCommandAsync(
+    ip: string,
+    email: string,
+    password: string,
+    payloadJson: string
+  ): Promise<NativeCommandResult>;
+  miioCommandAsync(
+    ip: string,
+    tokenHex: string,
+    method: string,
+    paramsJsonArray: string
+  ): Promise<NativeCommandResult>;
+  mideaAcCommandAsync(
+    ip: string,
+    deviceIdStr: string,
+    tokenHex: string,
+    keyHex: string,
+    powerOn: boolean,
+    tempC: number,
+    modeInt: number
+  ): Promise<NativeCommandResult>;
 }
 
 export default requireOptionalNativeModule<LanScannerNativeModule>('LanScanner');

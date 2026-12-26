@@ -19,11 +19,6 @@ import { Ionicons } from '@expo/vector-icons';
 import { AppSettings, ChatMessage, SmartDevice } from '../types/devices';
 import { Palette } from '../theme/colors';
 import { speakAssistantReply, stopSpeaking } from '../services/audioUtils';
-import {
-  checkGeminiAppInstalled,
-  launchOfficialGeminiVoice,
-  sendDevicesToOfficialGeminiApp,
-} from '../services/geminiAppBridge';
 
 interface AssistantTabProps {
   messages: ChatMessage[];
@@ -58,16 +53,10 @@ export const AssistantTab: React.FC<AssistantTabProps> = ({
   const [recognizing, setRecognizing] = useState(false);
   const [liveTranscript, setLiveTranscript] = useState('');
   const [micError, setMicError] = useState<string | null>(null);
-  const [geminiInstalled, setGeminiInstalled] = useState(false);
-  const [bridgeNotice, setBridgeNotice] = useState<string | null>(null);
 
   const pulseAnim = useRef(new Animated.Value(1)).current;
   const scrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
   const latestTranscriptRef = useRef('');
-
-  useEffect(() => {
-    checkGeminiAppInstalled().then(setGeminiInstalled);
-  }, []);
 
   useSpeechRecognitionEvent('start', () => {
     setRecognizing(true);
@@ -133,7 +122,6 @@ export const AssistantTab: React.FC<AssistantTabProps> = ({
   const handleToggleNativeSpeech = async () => {
     if (busy) return;
     setMicError(null);
-    setBridgeNotice(null);
     stopSpeaking();
 
     if (recognizing) {
@@ -161,18 +149,6 @@ export const AssistantTab: React.FC<AssistantTabProps> = ({
     }
   };
 
-  const handleOpenGeminiOverlay = async () => {
-    stopSpeaking();
-    const res = await launchOfficialGeminiVoice();
-    setBridgeNotice(res.message);
-  };
-
-  const handleSendWifiToGemini = async () => {
-    stopSpeaking();
-    const res = await sendDevicesToOfficialGeminiApp(devices);
-    setBridgeNotice(res.message);
-  };
-
   const handleSubmitText = async () => {
     const clean = inputText.trim();
     if (!clean || busy) return;
@@ -185,47 +161,19 @@ export const AssistantTab: React.FC<AssistantTabProps> = ({
       style={styles.container}
       behavior={Platform.OS === 'ios' ? 'padding' : undefined}
     >
-      {/* Direct Official Gemini App Bridge Strip (Zero API Key!) */}
+      {/* 100% Local In-App Voice Control Status Bar */}
       <View style={styles.geminiBridgeBar}>
         <View style={styles.bridgeHeaderRow}>
           <View style={styles.bridgeTitleWrap}>
-            <View
-              style={[
-                styles.liveDot,
-                { backgroundColor: geminiInstalled ? Palette.emerald : Palette.sky },
-              ]}
-            />
+            <View style={[styles.liveDot, { backgroundColor: Palette.emerald }]} />
             <Text style={styles.bridgeTitle}>
-              {geminiInstalled
-                ? 'Conectado con tu App Gemini del celular (Sin API Key)'
-                : 'Puente Directo a tu App Gemini (Sin API Key)'}
+              Control por Voz en CasaVoz (Sin salir de la app)
             </Text>
           </View>
           <Text style={styles.countMeta}>
-            {totalDevicesCount} Wi‑Fi · {activeDevicesCount} activos
+            {totalDevicesCount} Wi‑Fi · {activeDevicesCount} encendidos
           </Text>
         </View>
-
-        <View style={styles.bridgeActions}>
-          <Pressable
-            id="open-gemini-voice-button"
-            onPress={handleOpenGeminiOverlay}
-            style={({ pressed }) => [styles.geminiPrimaryBtn, pressed && { opacity: 0.82 }]}
-          >
-            <Ionicons name="sparkles" size={15} color="#111315" />
-            <Text style={styles.geminiPrimaryBtnText}>Abrir Gemini Voz del Cel</Text>
-          </Pressable>
-
-          <Pressable
-            id="send-wifi-to-gemini-button"
-            onPress={handleSendWifiToGemini}
-            style={({ pressed }) => [styles.geminiSecondaryBtn, pressed && { opacity: 0.82 }]}
-          >
-            <Ionicons name="share-outline" size={15} color={Palette.sky} />
-            <Text style={styles.geminiSecondaryBtnText}>Enviar Wi‑Fi a Gemini</Text>
-          </Pressable>
-        </View>
-        {bridgeNotice ? <Text style={styles.bridgeNotice}>{bridgeNotice}</Text> : null}
       </View>
 
       {/* In-App Native On-Device Voice Control Orb */}

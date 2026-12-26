@@ -296,37 +296,7 @@ export async function runLocalAndGeminiAppTurn(
   const rawText = input.text.trim();
   const lower = normalizeEs(rawText);
 
-  // 1. Direct request to open / consult the user's installed official Gemini App
-  if (
-    lower.includes('app de gemini') ||
-    lower.includes('abre gemini') ||
-    lower.includes('abri gemini') ||
-    lower.includes('abrir gemini') ||
-    lower.includes('enviar a gemini') ||
-    lower.includes('preguntale a gemini')
-  ) {
-    if (
-      lower.includes('voz') ||
-      lower === 'abre gemini' ||
-      lower === 'abri gemini' ||
-      lower === 'abrir gemini'
-    ) {
-      const res = await launchOfficialGeminiVoice();
-      return {
-        replyText: res.message,
-        executedActions: [],
-        openedExternalGemini: res.ok,
-      };
-    }
-    const res = await sendDevicesToOfficialGeminiApp(input.devices, rawText);
-    return {
-      replyText: res.message,
-      executedActions: [],
-      openedExternalGemini: res.ok,
-    };
-  }
-
-  // 2. Scan real Wi-Fi network
+  // 1. Scan real Wi-Fi network
   if (
     lower.includes('escanea') ||
     lower.includes('buscar dispositivos') ||
@@ -344,7 +314,7 @@ export async function runLocalAndGeminiAppTurn(
     };
   }
 
-  // 3. List / report connected Wi-Fi devices
+  // 2. List / report connected Wi-Fi devices
   if (
     lower.includes('que dispositivos') ||
     lower.includes('cuantos dispositivos') ||
@@ -365,14 +335,14 @@ export async function runLocalAndGeminiAppTurn(
       .map((d) => `${d.name}${d.ip ? ` (${d.ip})` : ''}`)
       .join(', ');
     return {
-      replyText: `Hay ${input.devices.length} equipos en tu Wi‑Fi (${controllable} listos para controlar): ${sample}${
+      replyText: `Hay ${input.devices.length} equipos en tu Wi‑Fi (${controllable} listos para controlar en CasaVoz): ${sample}${
         input.devices.length > 6 ? ' y más.' : '.'
       }`,
       executedActions: [],
     };
   }
 
-  // 4. Multi-clause Smart Home Control ("prendé la tele y apagá la luz")
+  // 3. Multi-clause Smart Home Control ("prendé la tele y apagá la luz") — 100% inside CasaVoz!
   const clauses = rawText.split(/\s+(?:y|e|luego|despues)\s+|,\s*/i).filter(Boolean);
   const allCommands: DeviceCommand[] = [];
   for (const clause of clauses) {
@@ -394,13 +364,13 @@ export async function runLocalAndGeminiAppTurn(
     };
   }
 
-  // 5. Check if the user mentioned a detected Wi-Fi device that isn't configured with a driver yet
+  // 4. Check if the user mentioned a detected Wi-Fi device that isn't configured with a driver yet
   const nonControllableMatch = input.devices.find(
     (d) => !d.controllable && matchesDevice(lower, d)
   );
   if (nonControllableMatch) {
     return {
-      replyText: `Encontré "${nonControllableMatch.name}" (${nonControllableMatch.ip || 'Wi‑Fi'}), pero aún no tiene controlador asignado. En la pestaña Red Wi‑Fi toca la tarjeta → "Elegir Marca / Tipo" (o "Prender con Gemini" si ya está en Google Home).`,
+      replyText: `Encontré "${nonControllableMatch.name}" (${nonControllableMatch.ip || 'Wi‑Fi'}), pero aún no tiene marca asignada. En la pestaña Red Wi‑Fi toca "Clave / Marca" en su tarjeta para configurarlo.`,
       executedActions: [],
     };
   }
@@ -414,7 +384,7 @@ export async function runLocalAndGeminiAppTurn(
   }
 
   return {
-    replyText: `No encontré un equipo con ese nombre para "${rawText}". Puedes renombrar tus equipos tocando "Editar / Marca" en su tarjeta (ej. "TV Living" o "Luz Dormitorio") y decirme "prendé la tele" o "apagá la luz".`,
+    replyText: `No encontré un equipo con ese nombre para "${rawText}". Puedes renombrar o poner la clave de tus equipos tocando "Clave / Marca" en su tarjeta (ej. "TV Living", "Aire" o "Luz Dormitorio") y decirme "prendé la tele" o "apagá la luz".`,
     executedActions: [],
   };
 }

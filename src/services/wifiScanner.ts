@@ -1,7 +1,13 @@
 import { Platform } from 'react-native';
 import * as Network from 'expo-network';
 import LanScannerModule, { NativeLanHost } from '../../modules/lan-scanner';
-import { DeviceCategory, DeviceCommand, SmartDevice, WifiScanProgress } from '../types/devices';
+import {
+  AppSettings,
+  DeviceCategory,
+  DeviceCommand,
+  SmartDevice,
+  WifiScanProgress,
+} from '../types/devices';
 import {
   executeDirectLanDriverCommand,
   extractUpnpServiceUrls,
@@ -222,6 +228,7 @@ async function classifyNativeLanHost(host: NativeLanHost): Promise<SmartDevice> 
       ip,
       port: 6444,
       mac: baseMac,
+      mideaDeviceId: metaObj?.mideaId ? String(metaObj.mideaId) : undefined,
       openPorts: Array.from(ports),
       hostname: host.hostname,
       discoverySource: 'Aire Wi‑Fi :6444',
@@ -549,7 +556,7 @@ async function classifyNativeLanHost(host: NativeLanHost): Promise<SmartDevice> 
       ports.has(20060) ||
       mdns.some((s) => s.includes('shelly') || s.includes('wled') || s.includes('hue')))
   ) {
-    const [shellyG2, shellyG1, wledRes, tasmotaRes, hueCfgRes, sonyRes] = await Promise.all([
+    const [shellyG2, shellyG1, wledRes, tasmotaRes, hueCfgRes, sonyRes, tapoRes] = await Promise.all([
       ports.has(80) || mdns.some((s) => s.includes('shelly'))
         ? fetchWithTimeout(`http://${ip}/rpc/Shelly.GetDeviceInfo`, 700)
         : Promise.resolve(null),
@@ -575,6 +582,13 @@ async function classifyNativeLanHost(host: NativeLanHost): Promise<SmartDevice> 
               params: [],
               version: '1.0',
             }),
+          })
+        : Promise.resolve(null),
+      ports.has(80)
+        ? fetchWithTimeout(`http://${ip}/app`, 700, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ method: 'component_nego' }),
           })
         : Promise.resolve(null),
     ]);
@@ -751,6 +765,36 @@ async function classifyNativeLanHost(host: NativeLanHost): Promise<SmartDevice> 
       }
     }
 
+    if (tapoRes && tapoRes.response.ok) {
+      try {
+        const tapoJson = await tapoRes.response.json();
+        if (tapoJson && typeof tapoJson.error_code === 'number') {
+          return {
+            id: `tapo:${ip}`,
+            name: hostLabel || `TP-Link Tapo (${ip})`,
+            room: 'Luces y Enchufes',
+            category: 'light',
+            protocol: 'tapo_lan',
+            ip,
+            port: 80,
+            mac: baseMac,
+            openPorts: Array.from(ports),
+            hostname: host.hostname,
+            discoverySource: 'TP-Link Tapo Wi‑Fi',
+            manufacturer: 'TP-Link Tapo',
+            model: 'Foco o Enchufe Tapo',
+            online: true,
+            isOn: false,
+            needsPairing: true,
+            latencyMs: host.latencyMs || tapoRes.latencyMs,
+            controllable: true,
+          };
+        }
+      } catch {
+        // continue
+      }
+    }
+
     if ((sonyRes && sonyRes.response.ok) || ports.has(20060)) {
       let isActive = true;
       if (sonyRes && sonyRes.response.ok) {
@@ -863,8 +907,13 @@ async function classifyNativeLanHost(host: NativeLanHost): Promise<SmartDevice> 
     };
   }
 
-  // 9. Tuya / Smart Life (UDP :6666/:6667 or TCP :6668) — Zero-Key Ready!
+  // 9. Tuya / Smart Life (UDP :6666/:6667/:7000 or TCP :6668)
   if (hint === 'tuya' || ports.has(6668) || ports.has(6669)) {
+    const detVer = String(metaObj?.version || '');
+    const tuyaVersion: SmartDevice['tuyaVersion'] =
+      detVer === '3.1' || detVer === '3.3' || detVer === '3.4' || detVer === '3.5'
+        ? detVer
+        : 'auto';
     return {
       id: `tuya:${ip}`,
       name: hostLabel || `Smart Life / Tuya (${ip})`,
@@ -875,9 +924,11 @@ async function classifyNativeLanHost(host: NativeLanHost): Promise<SmartDevice> 
       port: 6668,
       mac: baseMac,
       tuyaDeviceId: metaObj?.gwId || undefined,
+      tuyaVersion,
+      needsPairing: true,
       openPorts: Array.from(ports),
       hostname: host.hostname,
-      discoverySource: 'Smart Life / Tuya Wi‑Fi',
+      discoverySource: `Smart Life / Tuya${detVer ? ` v${detVer}` : ''}`,
       manufacturer: 'Smart Life / Tuya',
       model: 'Foco o Enchufe Wi‑Fi',
       online: true,
@@ -887,7 +938,7 @@ async function classifyNativeLanHost(host: NativeLanHost): Promise<SmartDevice> 
     };
   }
 
-  // 10. TP-Link Tapo (:20002) — Zero-Key Ready!
+  // 10. TP-Link Tapo (:20002)
   if (ports.has(20002)) {
     return {
       id: `tapo:${ip}`,
@@ -896,8 +947,9 @@ async function classifyNativeLanHost(host: NativeLanHost): Promise<SmartDevice> 
       category: 'light',
       protocol: 'tapo_lan',
       ip,
-      port: 20002,
+      port: 80,
       mac: baseMac,
+      needsPairing: true,
       openPorts: Array.from(ports),
       hostname: host.hostname,
       discoverySource: 'TP-Link Tapo Wi‑Fi',
@@ -912,6 +964,9 @@ async function classifyNativeLanHost(host: NativeLanHost): Promise<SmartDevice> 
 
   // 11. Xiaomi Mi Home (:54321 miIO) & Broadlink / AUX (:80 UDP)
   if (hint === 'miio' || mdns.some((s) => s.includes('miio'))) {
+    const autoToken = typeof metaObj?.token === 'string' && metaObj.token.length === 32
+      ? metaObj.token
+      : undefined;
     return {
       id: `miio:${ip}`,
       name: hostLabel || `Xiaomi Mi Home (${ip})`,
@@ -921,6 +976,8 @@ async function classifyNativeLanHost(host: NativeLanHost): Promise<SmartDevice> 
       ip,
       port: 54321,
       mac: baseMac,
+      miioToken: autoToken,
+      needsPairing: !autoToken,
       openPorts: Array.from(ports),
       hostname: host.hostname,
       discoverySource: 'Xiaomi Mi Home Wi‑Fi',
@@ -1176,13 +1233,24 @@ export function mergeScannedWithSavedDevices(
       authToken: prev.authToken || fresh.authToken,
       tuyaDeviceId: prev.tuyaDeviceId || fresh.tuyaDeviceId,
       tuyaLocalKey: prev.tuyaLocalKey || fresh.tuyaLocalKey,
-      tuyaVersion: prev.tuyaVersion || fresh.tuyaVersion,
+      tuyaVersion:
+        prev.tuyaVersion && prev.tuyaVersion !== 'auto'
+          ? prev.tuyaVersion
+          : fresh.tuyaVersion || prev.tuyaVersion,
       tuyaDpId: prev.tuyaDpId || fresh.tuyaDpId,
+      tapoEmail: prev.tapoEmail || fresh.tapoEmail,
+      tapoPassword: prev.tapoPassword || fresh.tapoPassword,
+      miioToken: prev.miioToken || fresh.miioToken,
+      mideaDeviceId: prev.mideaDeviceId || fresh.mideaDeviceId,
+      mideaToken: prev.mideaToken || fresh.mideaToken,
+      mideaKey: prev.mideaKey || fresh.mideaKey,
+      httpUser: prev.httpUser || fresh.httpUser,
+      httpPassword: prev.httpPassword || fresh.httpPassword,
       customOnUrl: prev.customOnUrl || fresh.customOnUrl,
       customOffUrl: prev.customOffUrl || fresh.customOffUrl,
       customMethod: prev.customMethod || fresh.customMethod,
       userCustomized: prev.userCustomized,
-      needsPairing: false,
+      needsPairing: prev.needsPairing ?? fresh.needsPairing,
     };
 
     mergedMap.set(merged.id, merged);
@@ -1195,7 +1263,7 @@ export function mergeScannedWithSavedDevices(
         prev.ip &&
         Array.from(mergedMap.values()).some((m) => m.ip === prev.ip && m.protocol !== 'hue');
       if (!mergedMap.has(prev.id) && !alreadyByIp) {
-        mergedMap.set(prev.id, { ...prev, needsPairing: false });
+        mergedMap.set(prev.id, prev);
       }
     }
   }
@@ -1413,7 +1481,8 @@ export async function scanLocalWifiSubnet(
 
 export async function executeDirectWifiCommand(
   device: SmartDevice,
-  cmd: DeviceCommand
+  cmd: DeviceCommand,
+  settings?: AppSettings
 ): Promise<{ updatedPatch: Partial<SmartDevice>; summary: string; extraDevices?: SmartDevice[] }> {
-  return executeDirectLanDriverCommand(device, cmd);
+  return executeDirectLanDriverCommand(device, cmd, settings);
 }

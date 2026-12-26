@@ -14,6 +14,7 @@ import {
   DeviceProtocol,
   ExecutedActionLog,
   SmartDevice,
+  TuyaCloudRegion,
   WifiScanProgress,
 } from './src/types/devices';
 import { Palette } from './src/theme/colors';
@@ -38,6 +39,7 @@ import {
   probeHostIp,
   scanLocalWifiSubnet,
 } from './src/services/wifiScanner';
+import { fetchTuyaCloudKeys } from './src/services/directControlDrivers';
 import { runLocalAndGeminiAppTurn } from './src/services/geminiAssistant';
 import { parseCasaVozDeepLink } from './src/services/geminiAppBridge';
 import { speakAssistantReply } from './src/services/audioUtils';
@@ -69,7 +71,7 @@ function AppShell() {
     {
       id: 'welcome-1',
       role: 'assistant',
-      text: 'Escanea tu Wi‑Fi en la pestaña Red Wi‑Fi para prender, apagar y controlar tus Smart TVs (Samsung, LG, Roku, Sony, Chromecast), luces y enchufes (Kasa, Shelly, Sonoff/Tasmota, WLED, Hue, Tuya), o dímelo por voz aquí.',
+      text: 'Escanea tu Wi‑Fi y configura las claves de tus equipos en la misma app para prender, apagar y controlar todo directo en CasaVoz (sin enviarte a ninguna otra app).',
       timestamp: Date.now(),
     },
   ]);
@@ -169,7 +171,8 @@ function AppShell() {
           } else {
             const { updatedPatch, summary, extraDevices } = await executeDirectWifiCommand(
               target,
-              cmd
+              cmd,
+              currentSettings
             );
             setLanDevices((prev) => {
               const map = new Map(prev.map((d) => [d.id, d]));
@@ -194,11 +197,22 @@ function AppShell() {
             });
           }
         } catch (err: any) {
+          const needsKeyModal = Boolean(err?.needsKeyModal);
+          if (needsKeyModal) {
+            setLanDevices((prev) => {
+              const next = prev.map((d) =>
+                d.id === target.id ? { ...d, needsPairing: true } : d
+              );
+              saveLanDevices(next);
+              return next;
+            });
+          }
           logs.push({
             deviceId: target.id,
             deviceName: target.name,
             summary: err?.message || `Fallo al controlar ${target.name}`,
             success: false,
+            needsKeyModal,
           });
         }
       }
@@ -539,6 +553,94 @@ function AppShell() {
     [syncHomeAssistant]
   );
 
+  const handleSaveGlobalTapo = useCallback(async (email: string, password: string) => {
+    const next: AppSettings = {
+      ...settingsRef.current,
+      tapoEmail: email,
+      tapoPassword: password,
+    };
+    setSettings(next);
+    await saveSettings(next);
+  }, []);
+
+  const handleSyncTuyaKeys = useCallback(
+    async (accessId: string, accessSecret: string, region: TuyaCloudRegion) => {
+      const res = await fetchTuyaCloudKeys(accessId, accessSecret, region);
+      if (!res.ok || res.devices.length === 0) {
+        return {
+          ok: res.ok,
+          message:
+            res.devices.length === 0 && res.ok
+              ? 'Autenticado en Tuya IoT, pero no se encontraron dispositivos vinculados al proyecto.'
+              : res.message,
+        };
+      }
+
+      let matchedOnLan = 0;
+      let addedFromCloud = 0;
+
+      setLanDevices((prev) => {
+        const next = [...prev];
+        const unclaimedTuyaIndices = next
+          .map((d, idx) => (d.protocol === 'tuya_lan' && !d.tuyaDeviceId ? idx : -1))
+          .filter((idx) => idx >= 0);
+
+        for (const imp of res.devices) {
+          let existingIdx = next.findIndex((d) => d.tuyaDeviceId === imp.id);
+          if (existingIdx < 0 && unclaimedTuyaIndices.length === 1 && res.devices.length === 1) {
+            existingIdx = unclaimedTuyaIndices[0];
+          }
+          if (existingIdx >= 0) {
+            matchedOnLan++;
+            const cur = next[existingIdx];
+            next[existingIdx] = {
+              ...cur,
+              name: cur.userCustomized ? cur.name : imp.name || cur.name,
+              tuyaDeviceId: imp.id,
+              tuyaLocalKey: imp.localKey || cur.tuyaLocalKey,
+              needsPairing: false,
+            };
+          } else {
+            addedFromCloud++;
+            const catLower = (imp.category || '').toLowerCase();
+            const category: DeviceCategory =
+              catLower.includes('dj') || catLower.includes('dd') || catLower.includes('light')
+                ? 'light'
+                : catLower.includes('kt') || catLower.includes('wk')
+                ? 'climate'
+                : 'switch';
+            next.push({
+              id: `tuya_cloud:${imp.id}`,
+              name: imp.name || `Smart Life (${imp.id.slice(-4)})`,
+              room: category === 'climate' ? 'Clima' : 'Luces y Enchufes',
+              category,
+              protocol: 'tuya_lan',
+              tuyaDeviceId: imp.id,
+              tuyaLocalKey: imp.localKey || undefined,
+              tuyaVersion: 'auto',
+              discoverySource: 'Smart Life / Tuya',
+              manufacturer: 'Smart Life / Tuya',
+              model: imp.localKey ? 'Local Key lista' : 'Control Tuya directo',
+              online: imp.online,
+              isOn: false,
+              needsPairing: false,
+              userCustomized: true,
+              controllable: true,
+            });
+          }
+        }
+        saveLanDevices(next);
+        return next;
+      });
+
+      return {
+        ok: true,
+        message: `Claves Tuya guardadas en CasaVoz: ${matchedOnLan} vinculados en Wi‑Fi y ${addedFromCloud} importados de tu cuenta.`,
+      };
+    },
+    []
+  );
+
   const handleSelectHaHubIp = useCallback(async (ip: string) => {
     const next = { ...settingsRef.current, haUrl: `http://${ip}:8123` };
     setSettings(next);
@@ -578,7 +680,7 @@ function AppShell() {
             </View>
             <View>
               <Text style={styles.appTitle}>CasaVoz Wi‑Fi</Text>
-              <Text style={styles.appSubtitle}>Control Directo + Voz + Gemini</Text>
+              <Text style={styles.appSubtitle}>Control Directo con Claves + Voz Local</Text>
             </View>
           </View>
 
@@ -593,6 +695,7 @@ function AppShell() {
           {activeTab === 'devices' && (
             <DevicesTab
               devices={allDevices}
+              settings={settings}
               scanProgress={scanProgress}
               haConfigured={haConfigured}
               onCommand={(cmd) => executeCommands([cmd])}
@@ -602,6 +705,7 @@ function AppShell() {
               onProbeSingleIp={handleProbeSingleIp}
               onForceAddManualDevice={handleForceAddManualDevice}
               onUpdateDevice={handleUpdateDevice}
+              onSaveGlobalTapo={handleSaveGlobalTapo}
               onDeleteDevice={handleDeleteDevice}
               onSelectHaHubIp={handleSelectHaHubIp}
             />
@@ -624,6 +728,7 @@ function AppShell() {
               settings={settings}
               nativeEngineAvailable={Boolean(LanScannerModule)}
               onSaveSettings={handleSaveSettings}
+              onSyncTuyaKeys={handleSyncTuyaKeys}
               onTestHomeAssistant={handleTestHa}
             />
           )}
@@ -657,7 +762,7 @@ function AppShell() {
               color={activeTab === 'assistant' ? Palette.amber : Palette.textMuted}
             />
             <Text style={[styles.tabLabel, activeTab === 'assistant' && styles.tabLabelActive]}>
-              Voz + Gemini
+              Voz
             </Text>
           </Pressable>
 
@@ -667,12 +772,12 @@ function AppShell() {
             style={styles.tabItem}
           >
             <Ionicons
-              name={activeTab === 'settings' ? 'options' : 'options-outline'}
+              name={activeTab === 'settings' ? 'key' : 'key-outline'}
               size={22}
               color={activeTab === 'settings' ? Palette.amber : Palette.textMuted}
             />
             <Text style={[styles.tabLabel, activeTab === 'settings' && styles.tabLabelActive]}>
-              Vínculos
+              Claves
             </Text>
           </Pressable>
         </View>

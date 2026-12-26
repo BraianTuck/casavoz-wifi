@@ -60,7 +60,7 @@ export interface SmartDevice {
   model?: string;
   online: boolean;
   isOn: boolean;
-  // Automatic tokens (negotiated automatically without asking user for keys)
+  // Local keys & device credentials (stored locally inside CasaVoz)
   needsPairing?: boolean;
   pairingHint?: string;
   authToken?: string;
@@ -68,8 +68,16 @@ export interface SmartDevice {
   hueLightId?: string;
   tuyaDeviceId?: string;
   tuyaLocalKey?: string;
-  tuyaVersion?: '3.3' | '3.1';
+  tuyaVersion?: 'auto' | '3.1' | '3.3' | '3.4' | '3.5';
   tuyaDpId?: string;
+  tapoEmail?: string;
+  tapoPassword?: string;
+  miioToken?: string;
+  mideaDeviceId?: string;
+  mideaToken?: string;
+  mideaKey?: string;
+  httpUser?: string;
+  httpPassword?: string;
   upnpRenderingUrl?: string;
   upnpAvTransportUrl?: string;
   customOnUrl?: string;
@@ -136,6 +144,7 @@ export interface ExecutedActionLog {
   deviceName: string;
   summary: string;
   success: boolean;
+  needsKeyModal?: boolean;
 }
 
 export interface ChatMessage {
@@ -147,9 +156,16 @@ export interface ChatMessage {
   actions?: ExecutedActionLog[];
 }
 
+export type TuyaCloudRegion = 'us' | 'eu' | 'cn' | 'in';
+
 export interface AppSettings {
   haUrl: string;
   haToken: string;
+  tapoEmail: string;
+  tapoPassword: string;
+  tuyaAccessId: string;
+  tuyaAccessSecret: string;
+  tuyaRegion: TuyaCloudRegion;
   subnetPrefix: string;
   ttsEnabled: boolean;
   assistantName: string;

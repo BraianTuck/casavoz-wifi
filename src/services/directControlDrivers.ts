@@ -1,6 +1,66 @@
 import LanScannerModule from '../../modules/lan-scanner';
-import { DeviceCommand, SmartDevice } from '../types/devices';
-import { sendDirectOrderToGeminiApp } from './geminiAppBridge';
+import { AppSettings, DeviceCommand, SmartDevice } from '../types/devices';
+
+export class MissingDeviceKeyError extends Error {
+  readonly needsKeyModal = true;
+  constructor(message: string) {
+    super(message);
+    this.name = 'MissingDeviceKeyError';
+  }
+}
+
+export function encodeBasicAuthHeader(user?: string, pass?: string): Record<string, string> {
+  if (!user && !pass) return {};
+  const raw = `${user || ''}:${pass || ''}`;
+  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=';
+  let output = '';
+  for (let block = 0, charCode: number, i = 0, map = chars;
+    raw.charAt(i | 0) || ((map = '='), i % 1);
+    output += map.charAt(63 & (block >> (8 - (i % 1) * 8)))
+  ) {
+    charCode = raw.charCodeAt((i += 3 / 4));
+    block = (block << 8) | (charCode & 0xff);
+  }
+  return { Authorization: `Basic ${output}` };
+}
+
+export function deviceMissingCredentials(
+  device: SmartDevice,
+  settings?: AppSettings
+): string | null {
+  switch (device.protocol) {
+    case 'tapo_lan': {
+      const email = (device.tapoEmail || settings?.tapoEmail || '').trim();
+      const pass = device.tapoPassword || settings?.tapoPassword || '';
+      return email && pass ? null : 'Cuenta Tapo (Email y Contraseña)';
+    }
+    case 'tuya_lan': {
+      const hasLocal =
+        Boolean(device.tuyaDeviceId?.trim()) &&
+        Boolean(device.tuyaLocalKey && device.tuyaLocalKey.trim().length === 16);
+      const hasCloud =
+        Boolean(device.tuyaDeviceId?.trim()) &&
+        Boolean(settings?.tuyaAccessId?.trim() && settings?.tuyaAccessSecret?.trim());
+      return hasLocal || hasCloud ? null : 'Device ID + Local Key (16 caracteres)';
+    }
+    case 'miio_lan': {
+      const tok = (device.miioToken || '').replace(/[^0-9a-fA-F]/g, '');
+      return tok.length === 32 ? null : 'Token Xiaomi (32 caracteres hex)';
+    }
+    case 'midea_ac': {
+      if (device.needsPairing) {
+        const tok = (device.mideaToken || '').replace(/[^0-9a-fA-F]/g, '');
+        const key = (device.mideaKey || '').replace(/[^0-9a-fA-F]/g, '');
+        return tok.length === 128 && key.length === 64 ? null : 'Token y Key Midea V3';
+      }
+      return null;
+    }
+    case 'lan_host':
+      return device.controllable ? 'Elegir Marca y Clave' : null;
+    default:
+      return null;
+  }
+}
 
 export async function fetchWithTimeout(
   url: string,
@@ -173,7 +233,7 @@ export async function pairPhilipsHueBridge(
     if (first?.error) {
       if (first.error.type === 101) {
         throw new Error(
-          'Toca una sola vez el botón redondo encima de tu puente Philips Hue y vuelve a presionar aquí.'
+          'Toca una sola vez el botón redondo encima de tu puente Philips Hue y vuelve a presionar Cargar Luces.'
         );
       }
       throw new Error(`Hue Bridge: ${first.error.description || 'error de conexión'}`);
@@ -217,6 +277,42 @@ export async function pairPhilipsHueBridge(
   }
 
   return { token, lights };
+}
+
+export interface ImportedTuyaCloudDevice {
+  id: string;
+  name: string;
+  localKey: string;
+  category: string;
+  online: boolean;
+}
+
+export async function fetchTuyaCloudKeys(
+  accessId: string,
+  accessSecret: string,
+  region: string
+): Promise<{ ok: boolean; message: string; devices: ImportedTuyaCloudDevice[] }> {
+  if (!LanScannerModule) {
+    return {
+      ok: false,
+      message: 'La descarga directa de Local Keys de Tuya requiere el APK instalado en Android.',
+      devices: [],
+    };
+  }
+  const res = await LanScannerModule.tuyaFetchCloudKeysAsync(accessId, accessSecret, region);
+  if (!res.ok) {
+    return { ok: false, message: res.message, devices: [] };
+  }
+  try {
+    const parsed = JSON.parse(res.response || '[]');
+    return {
+      ok: true,
+      message: res.message,
+      devices: Array.isArray(parsed) ? parsed : [],
+    };
+  } catch {
+    return { ok: false, message: 'Respuesta inesperada de Tuya IoT.', devices: [] };
+  }
 }
 
 const ROKU_APP_IDS: Record<string, string> = {
@@ -264,97 +360,30 @@ function computeTargetOnState(device: SmartDevice, cmd: DeviceCommand): boolean 
   return !device.isOn;
 }
 
-/**
- * Zero-Key Bridge for cloud-encrypted ecosystems (Smart Life / Tuya, TP-Link Tapo, Midea AC, Xiaomi Mi Home):
- * Sends the natural-language Google Home command directly to the phone's installed Gemini app
- * so the user NEVER has to hunt for cryptographic developer keys!
- */
-async function bridgeZeroKeyCommandViaGemini(
-  device: SmartDevice,
-  cmd: DeviceCommand
-): Promise<{ updatedPatch: Partial<SmartDevice>; summary: string }> {
-  // Clean IP suffix from display name so Google Home matches the device cleanly
-  const cleanName = device.name.replace(/\s*\(\d+\.\d+\.\d+\.\d+\)\s*/g, '').trim() || device.name;
-  let phrase = `@Google Home Enciende ${cleanName}`;
-  const patch: Partial<SmartDevice> = {};
-
-  switch (cmd.command) {
-    case 'turn_on':
-      phrase = `@Google Home Enciende ${cleanName}`;
-      patch.isOn = true;
-      break;
-    case 'turn_off':
-      phrase = `@Google Home Apaga ${cleanName}`;
-      patch.isOn = false;
-      break;
-    case 'toggle':
-      phrase = `@Google Home ${device.isOn ? 'Apaga' : 'Enciende'} ${cleanName}`;
-      patch.isOn = !device.isOn;
-      break;
-    case 'set_brightness': {
-      const pct = Math.max(1, Math.min(100, Math.round(cmd.numericValue ?? 75)));
-      phrase = `@Google Home Pon el brillo de ${cleanName} al ${pct} por ciento`;
-      patch.isOn = true;
-      patch.brightness = pct;
-      break;
-    }
-    case 'set_color':
-      phrase = `@Google Home Pon ${cleanName} en color ${cmd.textValue || 'cálido'}`;
-      patch.isOn = true;
-      patch.colorHex = resolveColorHex(cmd.textValue);
-      break;
-    case 'set_temperature': {
-      const temp = Math.max(16, Math.min(30, Math.round(cmd.numericValue ?? 23)));
-      phrase = `@Google Home Pon ${cleanName} a ${temp} grados`;
-      patch.isOn = true;
-      patch.temperature = temp;
-      break;
-    }
-    case 'set_hvac_mode': {
-      if (cmd.textValue === 'off') {
-        phrase = `@Google Home Apaga ${cleanName}`;
-        patch.isOn = false;
-        patch.hvacMode = 'off';
-      } else {
-        const modeEs = cmd.textValue === 'heat' ? 'calor' : cmd.textValue === 'cool' ? 'frío' : 'automático';
-        phrase = `@Google Home Pon ${cleanName} en modo ${modeEs}`;
-        patch.isOn = true;
-        patch.hvacMode = (cmd.textValue as SmartDevice['hvacMode']) || 'cool';
-      }
-      break;
-    }
-    default:
-      phrase = `@Google Home ${device.isOn ? 'Apaga' : 'Enciende'} ${cleanName}`;
-      patch.isOn = !device.isOn;
-      break;
-  }
-
-  if (patch.isOn && device.mac && LanScannerModule) {
-    await LanScannerModule.sendWakeOnLanAsync(device.mac, getBroadcastForIp(device.ip));
-  }
-
-  await sendDirectOrderToGeminiApp(phrase);
-  return {
-    updatedPatch: patch,
-    summary: `Enviado sin llaves a tu App Gemini: "${phrase}" (tip: ponle en Editar el mismo nombre que tiene en Smart Life / Google Home)`,
-  };
-}
-
 export async function triggerWakeOnLanForDevice(device: SmartDevice): Promise<string> {
   if (!device.mac) {
-    throw new Error(`Aún no se detectó la MAC de ${device.name}.`);
+    throw new Error(`Configura la dirección MAC de ${device.name} en Configurar Clave.`);
   }
   if (!LanScannerModule) {
-    throw new Error('Wake-on-LAN requiere la app instalada en Android.');
+    throw new Error('Wake-on-LAN requiere el APK instalado en Android.');
   }
   const res = await LanScannerModule.sendWakeOnLanAsync(device.mac, getBroadcastForIp(device.ip));
   if (!res.ok) throw new Error(res.message);
   return res.message;
 }
 
+function assertNativeApk(deviceName: string) {
+  if (!LanScannerModule) {
+    throw new Error(
+      `Instala y abre el APK en tu celular Android conectado al Wi‑Fi para controlar ${deviceName} localmente.`
+    );
+  }
+}
+
 export async function executeDirectLanDriverCommand(
   device: SmartDevice,
-  cmd: DeviceCommand
+  cmd: DeviceCommand,
+  settings?: AppSettings
 ): Promise<{ updatedPatch: Partial<SmartDevice>; summary: string; extraDevices?: SmartDevice[] }> {
   const ip = device.ip || device.bridgeIp;
 
@@ -366,11 +395,10 @@ export async function executeDirectLanDriverCommand(
     };
   }
 
-  // 1. Philips WiZ Smart Bulbs & Plugs (UDP :38899 — 100% Zero Key!)
+  // 1. Philips WiZ Smart Bulbs & Plugs (UDP :38899 — 100% Local)
   if (device.protocol === 'wiz_lan') {
-    if (!LanScannerModule || !ip) {
-      return bridgeZeroKeyCommandViaGemini(device, cmd);
-    }
+    assertNativeApk(device.name);
+    if (!ip) throw new Error(`Falta la IP local de ${device.name}.`);
 
     let params: Record<string, any> = {};
     const patch: Partial<SmartDevice> = {};
@@ -396,22 +424,21 @@ export async function executeDirectLanDriverCommand(
       label = targetOn ? 'encendido' : 'apagado';
     }
 
-    const res = await LanScannerModule.wizCommandAsync(
+    const res = await LanScannerModule!.wizCommandAsync(
       ip,
       JSON.stringify({ id: 1, method: 'setPilot', params })
     );
     if (!res.ok) throw new Error(res.message);
     return {
       updatedPatch: patch,
-      summary: `${device.name}: ${label} vía Wi‑Fi directo`,
+      summary: `${device.name}: ${label} en CasaVoz`,
     };
   }
 
-  // 2. Panavox / Gree / EWPE Smart Air Conditioner (UDP :7000 — Auto-Bind, 100% Zero User Key!)
+  // 2. Panavox / Gree / EWPE Smart Air Conditioner (UDP :7000 — Auto-Bind Local)
   if (device.protocol === 'gree_ac') {
-    if (!LanScannerModule || !ip) {
-      return bridgeZeroKeyCommandViaGemini(device, cmd);
-    }
+    assertNativeApk(device.name);
+    if (!ip) throw new Error(`Falta la IP local de ${device.name}.`);
 
     let cols: string[] = ['Pow'];
     let dat: number[] = [1];
@@ -455,7 +482,7 @@ export async function executeDirectLanDriverCommand(
       label = targetOn ? 'encendido' : 'apagado';
     }
 
-    const res = await LanScannerModule.greeAcCommandAsync(
+    const res = await LanScannerModule!.greeAcCommandAsync(
       ip,
       JSON.stringify(cols),
       JSON.stringify(dat)
@@ -463,29 +490,332 @@ export async function executeDirectLanDriverCommand(
     if (!res.ok) throw new Error(res.message);
     return {
       updatedPatch: patch,
-      summary: `${device.name}: ${label} vía Wi‑Fi directo`,
+      summary: `${device.name}: ${label}`,
     };
   }
 
-  // 3. Xiaomi / Yeelight Wi-Fi Bulbs & Lamps (TCP :55443 — Zero Key!)
-  if (device.protocol === 'yeelight') {
-    if (!LanScannerModule || !ip) {
-      return bridgeZeroKeyCommandViaGemini(device, cmd);
+  // 3. Midea / Panavox-Midea Air Conditioner (TCP :6444 — V2 Direct + V3 8370 Token/Key)
+  if (device.protocol === 'midea_ac') {
+    assertNativeApk(device.name);
+    if (!ip) throw new Error(`Falta la IP local de ${device.name}.`);
+
+    const patch: Partial<SmartDevice> = {};
+    let powerOn = device.isOn;
+    let tempC = device.temperature ?? 23;
+    let hvacMode: 'auto' | 'cool' | 'heat' | 'fan_only' =
+      device.hvacMode && device.hvacMode !== 'off' ? device.hvacMode : 'cool';
+    let label = '';
+
+    if (cmd.command === 'set_temperature') {
+      powerOn = true;
+      tempC = Math.max(17, Math.min(30, Math.round(cmd.numericValue ?? 23)));
+      patch.isOn = true;
+      patch.temperature = tempC;
+      patch.hvacMode = hvacMode;
+      label = `a ${tempC} °C`;
+    } else if (cmd.command === 'set_hvac_mode') {
+      if (cmd.textValue === 'off') {
+        powerOn = false;
+        patch.isOn = false;
+        patch.hvacMode = 'off';
+        label = 'apagado';
+      } else {
+        powerOn = true;
+        hvacMode =
+          cmd.textValue === 'auto' ||
+          cmd.textValue === 'cool' ||
+          cmd.textValue === 'heat' ||
+          cmd.textValue === 'fan_only'
+            ? cmd.textValue
+            : 'cool';
+        patch.isOn = true;
+        patch.hvacMode = hvacMode;
+        label = `modo ${hvacMode === 'heat' ? 'Calor' : hvacMode === 'cool' ? 'Frío' : 'Auto'}`;
+      }
+    } else {
+      powerOn = computeTargetOnState(device, cmd);
+      patch.isOn = powerOn;
+      label = powerOn ? 'encendido' : 'apagado';
     }
+
+    const modeMap: Record<string, number> = {
+      auto: 1,
+      cool: 2,
+      heat: 4,
+      fan_only: 5,
+    };
+    const modeInt = modeMap[hvacMode] ?? 2;
+
+    const res = await LanScannerModule!.mideaAcCommandAsync(
+      ip,
+      device.mideaDeviceId || '0',
+      device.mideaToken || '',
+      device.mideaKey || '',
+      powerOn,
+      tempC,
+      modeInt
+    );
+
+    if (!res.ok) {
+      if (res.token === 'NEEDS_V3_KEY') {
+        throw new MissingDeviceKeyError(res.message);
+      }
+      throw new Error(res.message);
+    }
+
+    patch.needsPairing = false;
+    return {
+      updatedPatch: patch,
+      summary: `${device.name}: ${label}`,
+    };
+  }
+
+  // 4. TP-Link Tapo Smart Bulbs & Plugs (KLAP v2 / KLAP v1 / SecurePassthrough with Tapo Email & Password)
+  if (device.protocol === 'tapo_lan') {
+    const email = (device.tapoEmail || settings?.tapoEmail || '').trim();
+    const password = device.tapoPassword || settings?.tapoPassword || '';
+    if (!email || !password) {
+      throw new MissingDeviceKeyError(
+        `Ingresa tu Email y Contraseña de TP-Link Tapo para controlar ${device.name} dentro de CasaVoz.`
+      );
+    }
+    assertNativeApk(device.name);
+    if (!ip) throw new Error(`Falta la IP local de ${device.name}.`);
+
+    let params: Record<string, any> = {};
+    const patch: Partial<SmartDevice> = { needsPairing: false };
+    let label = '';
 
     if (cmd.command === 'set_brightness' && cmd.numericValue !== undefined) {
       const pct = Math.max(1, Math.min(100, Math.round(cmd.numericValue)));
-      await LanScannerModule.yeelightCommandAsync(
+      params = { device_on: true, brightness: pct };
+      patch.isOn = true;
+      patch.brightness = pct;
+      label = `brillo al ${pct}%`;
+    } else if (cmd.command === 'set_color') {
+      const hex = resolveColorHex(cmd.textValue);
+      const [r, g, b] = hexToRgb(hex);
+      const { hDeg, sPct } = rgbToHsv(r, g, b);
+      params = { device_on: true, hue: hDeg, saturation: sPct, color_temp: 0 };
+      patch.isOn = true;
+      patch.colorHex = hex;
+      label = 'color actualizado';
+    } else {
+      const targetOn = computeTargetOnState(device, cmd);
+      params = { device_on: targetOn };
+      patch.isOn = targetOn;
+      label = targetOn ? 'encendido' : 'apagado';
+    }
+
+    const payload = JSON.stringify({
+      method: 'set_device_info',
+      params,
+      requestTimeMils: Date.now(),
+    });
+
+    const res = await LanScannerModule!.tapoCommandAsync(ip, email, password, payload);
+    if (!res.ok) throw new Error(res.message);
+    return {
+      updatedPatch: patch,
+      summary: `${device.name}: ${label}`,
+    };
+  }
+
+  // 5. Smart Life / Tuya (Local TCP :6668 v3.1 / v3.3 / v3.4 / v3.5 + Direct Tuya IoT API inside CasaVoz)
+  if (device.protocol === 'tuya_lan') {
+    const devId = (device.tuyaDeviceId || '').trim();
+    const localKey = (device.tuyaLocalKey || '').trim();
+    const hasLocalKey = Boolean(devId && localKey.length === 16);
+    const hasCloudApi = Boolean(
+      devId && settings?.tuyaAccessId?.trim() && settings?.tuyaAccessSecret?.trim()
+    );
+
+    if (!hasLocalKey && !hasCloudApi) {
+      throw new MissingDeviceKeyError(
+        `Configura el Device ID y la Local Key (16 caracteres) de ${device.name} para manejarlo en CasaVoz.`
+      );
+    }
+    assertNativeApk(device.name);
+
+    const patch: Partial<SmartDevice> = { needsPairing: false };
+    let dps: Record<string, any> = {};
+    let cloudCommands: Array<{ code: string; value: any }> = [];
+    let label = '';
+
+    if (cmd.command === 'set_brightness' && cmd.numericValue !== undefined) {
+      const pct = Math.max(1, Math.min(100, Math.round(cmd.numericValue)));
+      const scaled1000 = Math.max(10, Math.min(1000, pct * 10));
+      dps = { '20': true, '22': scaled1000 };
+      cloudCommands = [
+        { code: 'switch_led', value: true },
+        { code: 'bright_value_v2', value: scaled1000 },
+      ];
+      patch.isOn = true;
+      patch.brightness = pct;
+      label = `brillo al ${pct}%`;
+    } else if (cmd.command === 'set_color') {
+      const hex = resolveColorHex(cmd.textValue);
+      const [r, g, b] = hexToRgb(hex);
+      const { hDeg, sPct, vPct } = rgbToHsv(r, g, b);
+      const hHex = hDeg.toString(16).padStart(4, '0');
+      const sHex = Math.round(sPct * 10).toString(16).padStart(4, '0');
+      const vHex = Math.round(vPct * 10).toString(16).padStart(4, '0');
+      dps = { '20': true, '21': 'colour', '24': `${hHex}${sHex}${vHex}` };
+      cloudCommands = [
+        { code: 'switch_led', value: true },
+        { code: 'work_mode', value: 'colour' },
+        { code: 'colour_data_v2', value: { h: hDeg, s: Math.round(sPct * 10), v: Math.round(vPct * 10) } },
+      ];
+      patch.isOn = true;
+      patch.colorHex = hex;
+      label = 'color actualizado';
+    } else if (cmd.command === 'set_temperature' && device.category === 'climate') {
+      const temp = Math.max(16, Math.min(30, Math.round(cmd.numericValue ?? 23)));
+      dps = { '1': true, '2': temp };
+      cloudCommands = [
+        { code: 'switch', value: true },
+        { code: 'temp_set', value: temp },
+      ];
+      patch.isOn = true;
+      patch.temperature = temp;
+      label = `a ${temp} °C`;
+    } else {
+      const targetOn = computeTargetOnState(device, cmd);
+      const customDp = device.tuyaDpId?.trim();
+      if (customDp) {
+        dps = { [customDp]: targetOn };
+      } else if (device.category === 'light') {
+        dps = { '20': targetOn, '1': targetOn };
+      } else {
+        dps = { '1': targetOn };
+      }
+      cloudCommands = [
+        { code: device.category === 'light' ? 'switch_led' : 'switch_1', value: targetOn },
+      ];
+      patch.isOn = targetOn;
+      label = targetOn ? 'encendido' : 'apagado';
+    }
+
+    if (hasLocalKey && ip) {
+      const localRes = await LanScannerModule!.tuyaLocalCommandAsync(
+        ip,
+        devId,
+        localKey,
+        JSON.stringify(dps),
+        device.tuyaVersion || 'auto'
+      );
+      if (localRes.ok) {
+        if (
+          localRes.token &&
+          ['3.1', '3.3', '3.4', '3.5'].includes(localRes.token)
+        ) {
+          patch.tuyaVersion = localRes.token as SmartDevice['tuyaVersion'];
+        }
+        return {
+          updatedPatch: patch,
+          summary: `${device.name}: ${label} vía Wi‑Fi local`,
+        };
+      }
+      if (!hasCloudApi) {
+        throw new Error(localRes.message);
+      }
+    }
+
+    if (hasCloudApi) {
+      let cloudRes = await LanScannerModule!.tuyaCloudCommandAsync(
+        settings!.tuyaAccessId,
+        settings!.tuyaAccessSecret,
+        settings!.tuyaRegion || 'us',
+        devId,
+        JSON.stringify(cloudCommands)
+      );
+      if (!cloudRes.ok && (cmd.command === 'turn_on' || cmd.command === 'turn_off' || cmd.command === 'toggle')) {
+        const targetOn = Boolean(patch.isOn);
+        const fallbackCode = device.category === 'light' ? 'switch_1' : 'switch';
+        cloudRes = await LanScannerModule!.tuyaCloudCommandAsync(
+          settings!.tuyaAccessId,
+          settings!.tuyaAccessSecret,
+          settings!.tuyaRegion || 'us',
+          devId,
+          JSON.stringify([{ code: fallbackCode, value: targetOn }])
+        );
+      }
+      if (!cloudRes.ok) throw new Error(cloudRes.message);
+      return {
+        updatedPatch: patch,
+        summary: `${device.name}: ${label}`,
+      };
+    }
+  }
+
+  // 6. Xiaomi Mi Home (UDP :54321 miIO with 32-hex Token)
+  if (device.protocol === 'miio_lan') {
+    const cleanToken = (device.miioToken || '').replace(/[^0-9a-fA-F]/g, '');
+    if (cleanToken.length !== 32) {
+      throw new MissingDeviceKeyError(
+        `Ingresa el Token Xiaomi Mi Home (32 caracteres hex) de ${device.name}.`
+      );
+    }
+    assertNativeApk(device.name);
+    if (!ip) throw new Error(`Falta la IP local de ${device.name}.`);
+
+    if (cmd.command === 'set_brightness' && cmd.numericValue !== undefined) {
+      const pct = Math.max(1, Math.min(100, Math.round(cmd.numericValue)));
+      await LanScannerModule!.miioCommandAsync(ip, cleanToken, 'set_power', JSON.stringify(['on']));
+      const res = await LanScannerModule!.miioCommandAsync(
+        ip,
+        cleanToken,
+        'set_bright',
+        JSON.stringify([pct])
+      );
+      if (!res.ok) throw new Error(res.message);
+      return {
+        updatedPatch: { isOn: true, brightness: pct, needsPairing: false },
+        summary: `${device.name}: brillo al ${pct}%`,
+      };
+    }
+
+    const targetOn = computeTargetOnState(device, cmd);
+    let res = await LanScannerModule!.miioCommandAsync(
+      ip,
+      cleanToken,
+      'set_power',
+      JSON.stringify([targetOn ? 'on' : 'off'])
+    );
+    if (res.ok && res.response && res.response.includes('"error"')) {
+      // Newer Xiaomi MIoT firmware fallback (siid=2, piid=1)
+      res = await LanScannerModule!.miioCommandAsync(
+        ip,
+        cleanToken,
+        'set_properties',
+        JSON.stringify([{ siid: 2, piid: 1, value: targetOn }])
+      );
+    }
+    if (!res.ok) throw new Error(res.message);
+    return {
+      updatedPatch: { isOn: targetOn, needsPairing: false },
+      summary: `${device.name}: ${targetOn ? 'encendido' : 'apagado'}`,
+    };
+  }
+
+  // 7. Xiaomi / Yeelight Wi-Fi Bulbs & Lamps (TCP :55443)
+  if (device.protocol === 'yeelight') {
+    assertNativeApk(device.name);
+    if (!ip) throw new Error(`Falta la IP local de ${device.name}.`);
+
+    if (cmd.command === 'set_brightness' && cmd.numericValue !== undefined) {
+      const pct = Math.max(1, Math.min(100, Math.round(cmd.numericValue)));
+      await LanScannerModule!.yeelightCommandAsync(
         ip,
         'set_power',
         JSON.stringify(['on', 'smooth', 200])
       );
-      const res = await LanScannerModule.yeelightCommandAsync(
+      const res = await LanScannerModule!.yeelightCommandAsync(
         ip,
         'set_bright',
         JSON.stringify([pct, 'smooth', 250])
       );
-      if (!res.ok) return bridgeZeroKeyCommandViaGemini(device, cmd);
+      if (!res.ok) throw new Error(res.message);
       return {
         updatedPatch: { isOn: true, brightness: pct },
         summary: `${device.name}: brillo al ${pct}%`,
@@ -496,17 +826,17 @@ export async function executeDirectLanDriverCommand(
       const hex = resolveColorHex(cmd.textValue);
       const [r, g, b] = hexToRgb(hex);
       const rgbInt = (r << 16) + (g << 8) + b;
-      await LanScannerModule.yeelightCommandAsync(
+      await LanScannerModule!.yeelightCommandAsync(
         ip,
         'set_power',
         JSON.stringify(['on', 'smooth', 200])
       );
-      const res = await LanScannerModule.yeelightCommandAsync(
+      const res = await LanScannerModule!.yeelightCommandAsync(
         ip,
         'set_rgb',
         JSON.stringify([rgbInt, 'smooth', 250])
       );
-      if (!res.ok) return bridgeZeroKeyCommandViaGemini(device, cmd);
+      if (!res.ok) throw new Error(res.message);
       return {
         updatedPatch: { isOn: true, colorHex: hex },
         summary: `${device.name}: color actualizado`,
@@ -514,23 +844,26 @@ export async function executeDirectLanDriverCommand(
     }
 
     const targetOn = computeTargetOnState(device, cmd);
-    const res = await LanScannerModule.yeelightCommandAsync(
+    const res = await LanScannerModule!.yeelightCommandAsync(
       ip,
       'set_power',
       JSON.stringify([targetOn ? 'on' : 'off', 'smooth', 250])
     );
-    if (!res.ok) return bridgeZeroKeyCommandViaGemini(device, cmd);
+    if (!res.ok) throw new Error(res.message);
     return {
       updatedPatch: { isOn: targetOn },
-      summary: `${device.name} ${targetOn ? 'encendida' : 'apagada'} vía Wi‑Fi directo`,
+      summary: `${device.name} ${targetOn ? 'encendida' : 'apagada'}`,
     };
   }
 
-  // 4. Govee Wi-Fi Lights (UDP :4003 — Zero Key!)
-  if (device.protocol === 'govee_lan' && LanScannerModule && ip) {
+  // 8. Govee Wi-Fi Lights (UDP :4003)
+  if (device.protocol === 'govee_lan') {
+    assertNativeApk(device.name);
+    if (!ip) throw new Error(`Falta la IP local de ${device.name}.`);
+
     if (cmd.command === 'set_brightness' && cmd.numericValue !== undefined) {
       const pct = Math.max(1, Math.min(100, Math.round(cmd.numericValue)));
-      const res = await LanScannerModule.goveeCommandAsync(
+      const res = await LanScannerModule!.goveeCommandAsync(
         ip,
         JSON.stringify({ msg: { cmd: 'brightness', data: { value: pct } } })
       );
@@ -543,7 +876,7 @@ export async function executeDirectLanDriverCommand(
     if (cmd.command === 'set_color') {
       const hex = resolveColorHex(cmd.textValue);
       const [r, g, b] = hexToRgb(hex);
-      const res = await LanScannerModule.goveeCommandAsync(
+      const res = await LanScannerModule!.goveeCommandAsync(
         ip,
         JSON.stringify({
           msg: { cmd: 'colorwc', data: { color: { r, g, b }, colorTemInKelvin: 0 } },
@@ -556,26 +889,29 @@ export async function executeDirectLanDriverCommand(
       };
     }
     const targetOn = computeTargetOnState(device, cmd);
-    const res = await LanScannerModule.goveeCommandAsync(
+    const res = await LanScannerModule!.goveeCommandAsync(
       ip,
       JSON.stringify({ msg: { cmd: 'turn', data: { value: targetOn ? 1 : 0 } } })
     );
     if (!res.ok) throw new Error(res.message);
     return {
       updatedPatch: { isOn: targetOn },
-      summary: `${device.name} ${targetOn ? 'encendida' : 'apagada'} vía Wi‑Fi directo`,
+      summary: `${device.name} ${targetOn ? 'encendida' : 'apagada'}`,
     };
   }
 
-  // 5. LIFX Wi-Fi Bulbs (UDP :56700 — Zero Key!)
-  if (device.protocol === 'lifx_lan' && LanScannerModule && ip) {
+  // 9. LIFX Wi-Fi Bulbs (UDP :56700)
+  if (device.protocol === 'lifx_lan') {
+    assertNativeApk(device.name);
+    if (!ip) throw new Error(`Falta la IP local de ${device.name}.`);
+
     const targetOn =
       cmd.command === 'set_brightness' ? true : computeTargetOnState(device, cmd);
     const bri =
       cmd.command === 'set_brightness' && cmd.numericValue !== undefined
         ? Math.max(1, Math.min(100, Math.round(cmd.numericValue)))
         : device.brightness ?? 100;
-    const res = await LanScannerModule.lifxCommandAsync(ip, targetOn, bri);
+    const res = await LanScannerModule!.lifxCommandAsync(ip, targetOn, bri);
     if (!res.ok) throw new Error(res.message);
     return {
       updatedPatch: { isOn: targetOn, brightness: bri },
@@ -583,21 +919,26 @@ export async function executeDirectLanDriverCommand(
     };
   }
 
-  // 6. Shelly Gen1 / Gen2 / Gen3 (HTTP :80 — Zero Key!)
+  // 10. Shelly Gen1 / Gen2 / Gen3 (HTTP :80 + optional HTTP password)
   if (device.protocol === 'shelly' && ip) {
+    const authHeaders = encodeBasicAuthHeader(device.httpUser || 'admin', device.httpPassword);
+    const reqInit: RequestInit = device.httpPassword ? { headers: authHeaders } : {};
+
     if (cmd.command === 'set_brightness' && cmd.numericValue !== undefined) {
       const bri = Math.max(1, Math.min(100, Math.round(cmd.numericValue)));
       const g2Light = await fetchWithTimeout(
         `http://${ip}/rpc/Light.Set?id=0&on=true&brightness=${bri}`,
-        3000
+        3000,
+        reqInit
       );
       if (!g2Light || !g2Light.response.ok) {
         const g1Light = await fetchWithTimeout(
           `http://${ip}/light/0?turn=on&brightness=${bri}`,
-          3000
+          3000,
+          reqInit
         );
         if (!g1Light || !g1Light.response.ok) {
-          throw new Error(`Este Shelly (${ip}) es un interruptor de encendido/apagado.`);
+          throw new Error(`Este Shelly (${ip}) no aceptó brillo o requiere contraseña HTTP.`);
         }
       }
       return {
@@ -607,21 +948,38 @@ export async function executeDirectLanDriverCommand(
     }
 
     const targetOn = computeTargetOnState(device, cmd);
-    const gen2 = await fetchWithTimeout(`http://${ip}/rpc/Switch.Set?id=0&on=${targetOn}`, 2800);
+    const gen2 = await fetchWithTimeout(
+      `http://${ip}/rpc/Switch.Set?id=0&on=${targetOn}`,
+      2800,
+      reqInit
+    );
     if (!gen2 || !gen2.response.ok) {
+      if (gen2?.response.status === 401) {
+        throw new MissingDeviceKeyError(
+          `Este Shelly (${ip}) tiene clave web activa: ingrésala en Configurar Clave.`
+        );
+      }
       const gen2Light = await fetchWithTimeout(
         `http://${ip}/rpc/Light.Set?id=0&on=${targetOn}`,
-        2500
+        2500,
+        reqInit
       );
       if (!gen2Light || !gen2Light.response.ok) {
         const gen1 = await fetchWithTimeout(
           `http://${ip}/relay/0?turn=${targetOn ? 'on' : 'off'}`,
-          2800
+          2800,
+          reqInit
         );
         if (!gen1 || !gen1.response.ok) {
+          if (gen1?.response.status === 401) {
+            throw new MissingDeviceKeyError(
+              `Este Shelly (${ip}) requiere Usuario y Contraseña HTTP en Configurar Clave.`
+            );
+          }
           const gen1Light = await fetchWithTimeout(
             `http://${ip}/light/0?turn=${targetOn ? 'on' : 'off'}`,
-            2500
+            2500,
+            reqInit
           );
           if (!gen1Light || !gen1Light.response.ok) {
             throw new Error(`Shelly en ${ip} no respondió.`);
@@ -631,17 +989,27 @@ export async function executeDirectLanDriverCommand(
     }
     return {
       updatedPatch: { isOn: targetOn },
-      summary: `${device.name} ${targetOn ? 'encendido' : 'apagado'} vía Wi‑Fi directo`,
+      summary: `${device.name} ${targetOn ? 'encendido' : 'apagado'}`,
     };
   }
 
-  // 7. Sonoff / Tasmota HTTP (:80 — Zero Key!)
+  // 11. Sonoff / Tasmota HTTP (:80 + optional WebPassword)
   if (device.protocol === 'tasmota' && ip) {
+    const authPart = device.httpPassword
+      ? `user=${encodeURIComponent(device.httpUser || 'admin')}&password=${encodeURIComponent(
+          device.httpPassword
+        )}&`
+      : '';
+    const authHeaders = device.httpPassword
+      ? encodeBasicAuthHeader(device.httpUser || 'admin', device.httpPassword)
+      : undefined;
+
     if (cmd.command === 'set_brightness' && cmd.numericValue !== undefined) {
       const bri = Math.max(1, Math.min(100, Math.round(cmd.numericValue)));
       const res = await fetchWithTimeout(
-        `http://${ip}/cm?cmnd=${encodeURIComponent(`Dimmer ${bri}`)}`,
-        3000
+        `http://${ip}/cm?${authPart}cmnd=${encodeURIComponent(`Dimmer ${bri}`)}`,
+        3000,
+        authHeaders ? { headers: authHeaders } : undefined
       );
       if (!res || !res.response.ok) throw new Error(`Tasmota (${ip}) no respondió.`);
       return {
@@ -652,8 +1020,9 @@ export async function executeDirectLanDriverCommand(
     if (cmd.command === 'set_color') {
       const hex = resolveColorHex(cmd.textValue);
       const res = await fetchWithTimeout(
-        `http://${ip}/cm?cmnd=${encodeURIComponent(`Color2 ${hex.replace('#', '')}`)}`,
-        3000
+        `http://${ip}/cm?${authPart}cmnd=${encodeURIComponent(`Color2 ${hex.replace('#', '')}`)}`,
+        3000,
+        authHeaders ? { headers: authHeaders } : undefined
       );
       if (!res || !res.response.ok) throw new Error(`Tasmota (${ip}) no aceptó color.`);
       return {
@@ -663,17 +1032,23 @@ export async function executeDirectLanDriverCommand(
     }
     const targetOn = computeTargetOnState(device, cmd);
     const res = await fetchWithTimeout(
-      `http://${ip}/cm?cmnd=${encodeURIComponent(`Power ${targetOn ? 'On' : 'Off'}`)}`,
-      3000
+      `http://${ip}/cm?${authPart}cmnd=${encodeURIComponent(`Power ${targetOn ? 'On' : 'Off'}`)}`,
+      3000,
+      authHeaders ? { headers: authHeaders } : undefined
     );
+    if (res?.response.status === 401) {
+      throw new MissingDeviceKeyError(
+        `Este equipo Tasmota (${ip}) tiene contraseña web: ingrésala en Configurar Clave.`
+      );
+    }
     if (!res || !res.response.ok) throw new Error(`Tasmota en ${ip} no respondió.`);
     return {
       updatedPatch: { isOn: targetOn },
-      summary: `${device.name} ${targetOn ? 'encendido' : 'apagado'} vía Wi‑Fi directo`,
+      summary: `${device.name} ${targetOn ? 'encendido' : 'apagado'}`,
     };
   }
 
-  // 8. Sonoff eWeLink DIY (:8081 — Zero Key!)
+  // 12. Sonoff eWeLink DIY (:8081)
   if (device.protocol === 'sonoff_diy' && ip) {
     const targetOn = computeTargetOnState(device, cmd);
     const port = device.port || 8081;
@@ -681,20 +1056,20 @@ export async function executeDirectLanDriverCommand(
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        deviceid: '',
+        deviceid: device.tuyaDeviceId || '',
         data: { switch: targetOn ? 'on' : 'off' },
       }),
     });
     if (!res || !res.response.ok) {
-      return bridgeZeroKeyCommandViaGemini(device, cmd);
+      throw new Error(`Sonoff DIY (${ip}:${port}) no respondió.`);
     }
     return {
       updatedPatch: { isOn: targetOn },
-      summary: `${device.name} ${targetOn ? 'encendido' : 'apagado'} vía Wi‑Fi directo`,
+      summary: `${device.name} ${targetOn ? 'encendido' : 'apagado'}`,
     };
   }
 
-  // 9. WLED Smart LED Strip / Lamp (:80 — Zero Key!)
+  // 13. WLED Smart LED Strip / Lamp (:80)
   if (device.protocol === 'wled' && ip) {
     const body: Record<string, any> = {};
     const patch: Partial<SmartDevice> = {};
@@ -734,18 +1109,22 @@ export async function executeDirectLanDriverCommand(
     };
   }
 
-  // 10. ESPHome Local Web Server
+  // 14. ESPHome Local Web Server
   if (device.protocol === 'esphome' && ip) {
     const targetOn = computeTargetOnState(device, cmd);
     const slug = device.entityId || 'switch';
     const domain = device.category === 'light' ? 'light' : 'switch';
+    const authHeaders = encodeBasicAuthHeader(device.httpUser, device.httpPassword);
     const res = await fetchWithTimeout(
       `http://${ip}/${domain}/${slug}/${targetOn ? 'turn_on' : 'turn_off'}`,
       2600,
-      { method: 'POST' }
+      { method: 'POST', headers: authHeaders }
     );
+    if (res?.response.status === 401) {
+      throw new MissingDeviceKeyError(`ESPHome (${ip}) requiere usuario y clave HTTP.`);
+    }
     if (!res || !res.response.ok) {
-      return bridgeZeroKeyCommandViaGemini(device, cmd);
+      throw new Error(`Nodo ESPHome (${ip}) no respondió (verifica el ID de entidad en Configurar Clave).`);
     }
     return {
       updatedPatch: { isOn: targetOn },
@@ -753,11 +1132,9 @@ export async function executeDirectLanDriverCommand(
     };
   }
 
-  // 11. TP-Link Kasa Local TCP/UDP :9999 (Zero Key!)
+  // 15. TP-Link Kasa Local TCP/UDP :9999
   if (device.protocol === 'kasa_lan' && ip) {
-    if (!LanScannerModule) {
-      return bridgeZeroKeyCommandViaGemini(device, cmd);
-    }
+    assertNativeApk(device.name);
 
     if (device.category === 'light') {
       let lightState: Record<string, any> = {};
@@ -790,11 +1167,11 @@ export async function executeDirectLanDriverCommand(
           transition_light_state: lightState,
         },
       });
-      const res = await LanScannerModule.kasaCommandAsync(ip, payload);
-      if (!res.ok) return bridgeZeroKeyCommandViaGemini(device, cmd);
+      const res = await LanScannerModule!.kasaCommandAsync(ip, payload);
+      if (!res.ok) throw new Error(res.message);
       return {
         updatedPatch: patch,
-        summary: `${device.name}: ${label} vía Wi‑Fi directo`,
+        summary: `${device.name}: ${label}`,
       };
     }
 
@@ -802,15 +1179,15 @@ export async function executeDirectLanDriverCommand(
     const payload = JSON.stringify({
       system: { set_relay_state: { state: targetOn ? 1 : 0 } },
     });
-    const res = await LanScannerModule.kasaCommandAsync(ip, payload);
-    if (!res.ok) return bridgeZeroKeyCommandViaGemini(device, cmd);
+    const res = await LanScannerModule!.kasaCommandAsync(ip, payload);
+    if (!res.ok) throw new Error(res.message);
     return {
       updatedPatch: { isOn: targetOn },
-      summary: `${device.name} ${targetOn ? 'encendido' : 'apagado'} vía Wi‑Fi directo`,
+      summary: `${device.name} ${targetOn ? 'encendido' : 'apagado'}`,
     };
   }
 
-  // 12. Philips Hue Bridge (1-tap physical button) & Individual Hue Bulbs
+  // 16. Philips Hue Bridge & Individual Hue Bulbs
   if (device.protocol === 'hue_bridge' && ip) {
     const { token, lights } = await pairPhilipsHueBridge(ip, device.authToken);
     return {
@@ -829,7 +1206,9 @@ export async function executeDirectLanDriverCommand(
     const token = device.authToken;
     const lightId = device.hueLightId || '1';
     if (!bridge || !token) {
-      return bridgeZeroKeyCommandViaGemini(device, cmd);
+      throw new MissingDeviceKeyError(
+        `Ingresa el Token del Puente Philips Hue o presiona Cargar Luces en el puente.`
+      );
     }
 
     let body: Record<string, any> = {};
@@ -877,35 +1256,7 @@ export async function executeDirectLanDriverCommand(
     };
   }
 
-  // 13. Tuya / Smart Life: Zero-Key automatic bridge to Gemini (@Google Home), or local TCP if key exists
-  if (device.protocol === 'tuya_lan') {
-    if (
-      LanScannerModule &&
-      ip &&
-      device.tuyaDeviceId &&
-      device.tuyaLocalKey &&
-      device.tuyaLocalKey.trim().length === 16
-    ) {
-      const dpId = device.tuyaDpId?.trim() || (device.category === 'light' ? '20' : '1');
-      const targetOn = computeTargetOnState(device, cmd);
-      const res = await LanScannerModule.tuyaLocalCommandAsync(
-        ip,
-        device.tuyaDeviceId,
-        device.tuyaLocalKey,
-        JSON.stringify({ [dpId]: targetOn }),
-        device.tuyaVersion || '3.3'
-      );
-      if (res.ok) {
-        return {
-          updatedPatch: { isOn: targetOn },
-          summary: `${device.name} ${targetOn ? 'encendido' : 'apagado'} vía Wi‑Fi local`,
-        };
-      }
-    }
-    return bridgeZeroKeyCommandViaGemini(device, cmd);
-  }
-
-  // 14. Roku Smart TV & Stick (:8060 ECP — Zero Key!)
+  // 17. Roku Smart TV & Stick (:8060 ECP)
   if (device.protocol === 'roku' && ip) {
     let endpoint = '/keypress/Home';
     let patch: Partial<SmartDevice> = {};
@@ -1009,17 +1360,31 @@ export async function executeDirectLanDriverCommand(
     };
   }
 
-  // 15. Samsung Smart TV (:8001/:8002 + Wake-on-LAN — Zero manual key!)
+  // 18. Samsung Smart TV (:8001/:8002 Token Pairing + Wake-on-LAN)
   if (device.protocol === 'samsung_tv' && ip) {
-    if (!LanScannerModule) {
-      return bridgeZeroKeyCommandViaGemini(device, cmd);
+    assertNativeApk(device.name);
+
+    if (cmd.command === 'pair') {
+      const pairRes = await LanScannerModule!.samsungTvCommandAsync(
+        ip,
+        'PAIR_ONLY',
+        device.authToken || ''
+      );
+      if (!pairRes.ok) throw new Error(pairRes.message);
+      return {
+        updatedPatch: {
+          authToken: pairRes.token || device.authToken,
+          needsPairing: false,
+        },
+        summary: `${device.name}: TV Samsung vinculada y clave guardada en CasaVoz`,
+      };
     }
 
     if (cmd.command === 'turn_on' || (cmd.command === 'toggle' && !device.isOn)) {
       if (device.mac) {
-        await LanScannerModule.sendWakeOnLanAsync(device.mac, getBroadcastForIp(ip));
+        await LanScannerModule!.sendWakeOnLanAsync(device.mac, getBroadcastForIp(ip));
       }
-      const wsRes = await LanScannerModule.samsungTvCommandAsync(
+      const wsRes = await LanScannerModule!.samsungTvCommandAsync(
         ip,
         'KEY_POWER',
         device.authToken || ''
@@ -1086,7 +1451,7 @@ export async function executeDirectLanDriverCommand(
       patch.muted = !device.muted;
     }
 
-    const res = await LanScannerModule.samsungTvCommandAsync(
+    const res = await LanScannerModule!.samsungTvCommandAsync(
       ip,
       samsungKey,
       device.authToken || ''
@@ -1102,21 +1467,38 @@ export async function executeDirectLanDriverCommand(
     };
   }
 
-  // 16. LG WebOS Smart TV (:3000/:3001 + Wake-on-LAN — Zero manual key!)
+  // 19. LG WebOS Smart TV (:3000/:3001 Client-Key Pairing + Wake-on-LAN)
   if (device.protocol === 'lg_webos' && ip) {
-    if (!LanScannerModule) {
-      return bridgeZeroKeyCommandViaGemini(device, cmd);
+    assertNativeApk(device.name);
+
+    if (cmd.command === 'pair') {
+      const pairRes = await LanScannerModule!.lgWebOsCommandAsync(
+        ip,
+        'PAIR_ONLY',
+        '',
+        device.authToken || ''
+      );
+      if (!pairRes.ok) throw new Error(pairRes.message);
+      return {
+        updatedPatch: {
+          authToken: pairRes.token || device.authToken,
+          needsPairing: false,
+        },
+        summary: `${device.name}: TV LG vinculada y clave guardada en CasaVoz`,
+      };
     }
 
     if (cmd.command === 'turn_on' || (cmd.command === 'toggle' && !device.isOn)) {
-      if (device.mac) {
-        await LanScannerModule.sendWakeOnLanAsync(device.mac, getBroadcastForIp(ip));
-        return {
-          updatedPatch: { isOn: true },
-          summary: `${device.name}: encendido enviado por Wi‑Fi (Wake-on-LAN)`,
-        };
+      if (!device.mac) {
+        throw new MissingDeviceKeyError(
+          `Para encender tu TV LG apagada por Wi‑Fi, guarda su dirección MAC en Configurar Clave (o enciéndela una vez y escanea la red).`
+        );
       }
-      return bridgeZeroKeyCommandViaGemini(device, cmd);
+      await LanScannerModule!.sendWakeOnLanAsync(device.mac, getBroadcastForIp(ip));
+      return {
+        updatedPatch: { isOn: true },
+        summary: `${device.name}: encendido enviado por Wi‑Fi (Wake-on-LAN)`,
+      };
     }
 
     let uri = 'ssap://system/turnOff';
@@ -1184,7 +1566,7 @@ export async function executeDirectLanDriverCommand(
       }
     }
 
-    const res = await LanScannerModule.lgWebOsCommandAsync(
+    const res = await LanScannerModule!.lgWebOsCommandAsync(
       ip,
       uri,
       Object.keys(payload).length > 0 ? JSON.stringify(payload) : '',
@@ -1201,51 +1583,87 @@ export async function executeDirectLanDriverCommand(
     };
   }
 
-  // 17. Sony Bravia Smart TV (Tries Zero-Key Simple IP TCP :20060 + default PSKs + UPnP)
+  // 20. Sony Bravia Smart TV (PSK Key X-Auth-PSK + Simple IP TCP :20060)
   if (device.protocol === 'sony_bravia' && ip) {
-    if (cmd.command === 'turn_on' || cmd.command === 'turn_off' || cmd.command === 'toggle') {
-      const targetOn = computeTargetOnState(device, cmd);
-      if (targetOn && device.mac && LanScannerModule) {
-        await LanScannerModule.sendWakeOnLanAsync(device.mac, getBroadcastForIp(ip));
-      }
-      if (LanScannerModule) {
-        const simple = await LanScannerModule.sonySimpleIpCommandAsync(
-          ip,
-          targetOn ? '*SCPOWR0000000000000001' : '*SCPOWR0000000000000000'
-        );
-        if (simple.ok) {
-          return {
-            updatedPatch: { isOn: targetOn },
-            summary: `${device.name} ${targetOn ? 'encendida' : 'apagada'} vía Wi‑Fi directo`,
-          };
-        }
-      }
+    const pskCandidates = Array.from(
+      new Set([device.authToken?.trim() || '', '0000', '1111'])
+    );
 
-      for (const candidatePsk of [device.authToken || '', '0000', '1111']) {
+    if (cmd.command === 'volume_up' || cmd.command === 'volume_down' || cmd.command === 'set_volume') {
+      const delta = cmd.command === 'volume_up' ? '+5' : cmd.command === 'volume_down' ? '-5' : String(cmd.numericValue ?? 25);
+      for (const psk of pskCandidates) {
         const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-        if (candidatePsk) headers['X-Auth-PSK'] = candidatePsk;
-        const res = await fetchWithTimeout(`http://${ip}/sony/system`, 1800, {
+        if (psk) headers['X-Auth-PSK'] = psk;
+        const res = await fetchWithTimeout(`http://${ip}/sony/audio`, 2000, {
           method: 'POST',
           headers,
           body: JSON.stringify({
-            method: 'setPowerStatus',
-            id: 55,
-            params: [{ status: targetOn }],
+            method: 'setAudioVolume',
+            id: 60,
+            params: [{ target: 'speaker', volume: delta }],
             version: '1.0',
           }),
         });
         if (res && res.response.ok) {
           return {
-            updatedPatch: { isOn: targetOn, authToken: candidatePsk || undefined },
-            summary: `${device.name} ${targetOn ? 'encendida' : 'apagada'}`,
+            updatedPatch: { authToken: psk || device.authToken, needsPairing: false },
+            summary: `${device.name}: volumen actualizado`,
           };
         }
       }
-      return bridgeZeroKeyCommandViaGemini(device, cmd);
+      throw new MissingDeviceKeyError(
+        `Ingresa la Clave PSK de tu TV Sony Bravia (configúrala en Ajustes -> Red -> Control IP de la TV).`
+      );
     }
+
+    const targetOn = computeTargetOnState(device, cmd);
+    if (targetOn && device.mac && LanScannerModule) {
+      await LanScannerModule.sendWakeOnLanAsync(device.mac, getBroadcastForIp(ip));
+    }
+    if (LanScannerModule) {
+      const simple = await LanScannerModule.sonySimpleIpCommandAsync(
+        ip,
+        targetOn ? '*SCPOWR0000000000000001' : '*SCPOWR0000000000000000'
+      );
+      if (simple.ok) {
+        return {
+          updatedPatch: { isOn: targetOn },
+          summary: `${device.name} ${targetOn ? 'encendida' : 'apagada'}`,
+        };
+      }
+    }
+
+    for (const candidatePsk of pskCandidates) {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (candidatePsk) headers['X-Auth-PSK'] = candidatePsk;
+      const res = await fetchWithTimeout(`http://${ip}/sony/system`, 2000, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          method: 'setPowerStatus',
+          id: 55,
+          params: [{ status: targetOn }],
+          version: '1.0',
+        }),
+      });
+      if (res && res.response.ok) {
+        return {
+          updatedPatch: {
+            isOn: targetOn,
+            authToken: candidatePsk || device.authToken,
+            needsPairing: false,
+          },
+          summary: `${device.name} ${targetOn ? 'encendida' : 'apagada'}`,
+        };
+      }
+    }
+
+    throw new MissingDeviceKeyError(
+      `Ingresa la Clave PSK de tu TV Sony Bravia en Configurar Clave (ej. 0000 en Red -> Control IP -> Clave precompartida).`
+    );
   }
 
-  // 18. Chromecast / Google TV / Android TV / Panavox Google TV (:8008 DIAL + UPnP)
+  // 21. Chromecast / Google TV / Android TV (:8008 DIAL + Wake-on-LAN)
   if (device.protocol === 'chromecast' && ip) {
     if (cmd.command === 'launch_app' || cmd.command === 'turn_on' || (cmd.command === 'toggle' && !device.isOn)) {
       if (device.mac && LanScannerModule) {
@@ -1262,7 +1680,13 @@ export async function executeDirectLanDriverCommand(
           summary: `${device.name}: encendido / abriendo ${cmd.textValue || dialApp}`,
         };
       }
-      return bridgeZeroKeyCommandViaGemini(device, cmd);
+      if (device.mac && LanScannerModule) {
+        return {
+          updatedPatch: { isOn: true },
+          summary: `${device.name}: señal de encendido Wake-on-LAN enviada`,
+        };
+      }
+      throw new Error(`Android TV / Chromecast (${ip}:8008) no respondió.`);
     }
 
     if (cmd.command === 'turn_off' || (cmd.command === 'toggle' && device.isOn)) {
@@ -1275,7 +1699,7 @@ export async function executeDirectLanDriverCommand(
     }
   }
 
-  // 19. Universal UPnP / DLNA Smart TVs (Panavox, Hisense, TCL, Philips) & Speakers (Sonos, Bose)
+  // 22. Universal UPnP / DLNA Smart TVs & Speakers
   if (
     device.protocol === 'upnp_tv' ||
     device.protocol === 'upnp_speaker' ||
@@ -1365,37 +1789,52 @@ export async function executeDirectLanDriverCommand(
         };
       }
     }
+    throw new Error(
+      `Este equipo UPnP (${device.name}) no aceptó esa orden directa. Puedes cambiar su marca o clave en Configurar Clave.`
+    );
   }
 
-  // 20. Wake-on-LAN PC
-  if (device.protocol === 'wol_pc' && device.mac && LanScannerModule) {
-    const res = await LanScannerModule.sendWakeOnLanAsync(device.mac, getBroadcastForIp(ip));
-    if (res.ok) {
-      return {
-        updatedPatch: { isOn: true },
-        summary: `${device.name}: encendido enviado por red (Wake-on-LAN)`,
-      };
+  // 23. Wake-on-LAN PC
+  if (device.protocol === 'wol_pc') {
+    if (!device.mac) {
+      throw new MissingDeviceKeyError(
+        `Ingresa la dirección MAC de ${device.name} en Configurar Clave para encenderla por red.`
+      );
     }
+    assertNativeApk(device.name);
+    const res = await LanScannerModule!.sendWakeOnLanAsync(device.mac, getBroadcastForIp(ip));
+    if (!res.ok) throw new Error(res.message);
+    return {
+      updatedPatch: { isOn: true },
+      summary: `${device.name}: encendido enviado por red (Wake-on-LAN)`,
+    };
   }
 
-  // 21. Custom HTTP
+  // 24. Custom HTTP (with optional HTTP Basic Auth)
   if (device.protocol === 'custom_http') {
     const targetOn = computeTargetOnState(device, cmd);
     const targetUrl = targetOn ? device.customOnUrl : device.customOffUrl;
-    if (targetUrl) {
-      const res = await fetchWithTimeout(targetUrl, 3500, {
-        method: device.customMethod || 'GET',
-      });
-      if (res && res.response.ok) {
-        return {
-          updatedPatch: { isOn: targetOn },
-          summary: `${device.name} ${targetOn ? 'encendido' : 'apagado'} vía HTTP`,
-        };
-      }
+    if (!targetUrl) {
+      throw new MissingDeviceKeyError(
+        `Configura las URLs HTTP de encendido/apagado para ${device.name}.`
+      );
     }
+    const headers = encodeBasicAuthHeader(device.httpUser, device.httpPassword);
+    const res = await fetchWithTimeout(targetUrl, 3500, {
+      method: device.customMethod || 'GET',
+      headers,
+    });
+    if (!res || !res.response.ok) {
+      throw new Error(`HTTP (${targetUrl}) devolvió error o no respondió.`);
+    }
+    return {
+      updatedPatch: { isOn: targetOn },
+      summary: `${device.name} ${targetOn ? 'encendido' : 'apagado'} vía HTTP`,
+    };
   }
 
-  // 22. Universal Zero-Key Fallback (Tapo, Midea AC, Xiaomi miIO, Broadlink, Smart Life, or any Wi-Fi appliance):
-  // Directly bridges the exact action to the user's installed Gemini app (@Google Home) with zero keys!
-  return bridgeZeroKeyCommandViaGemini(device, cmd);
+  // 25. Unclassified LAN host or Broadlink: prompt user inside CasaVoz to choose brand & enter key
+  throw new MissingDeviceKeyError(
+    `Elige la marca de "${device.name}" (${ip || 'Wi‑Fi'}) y configura su clave para manejarlo directo en CasaVoz.`
+  );
 }

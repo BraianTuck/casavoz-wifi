@@ -13,6 +13,7 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import {
+  AppSettings,
   DeviceCommand,
   DeviceProtocol,
   ExecutedActionLog,
@@ -22,10 +23,10 @@ import {
 import { Palette } from '../theme/colors';
 import { DeviceCard } from './DeviceCard';
 import { DeviceConfigModal } from './DeviceConfigModal';
-import { sendDevicesToOfficialGeminiApp } from '../services/geminiAppBridge';
 
 interface DevicesTabProps {
   devices: SmartDevice[];
+  settings: AppSettings;
   scanProgress: WifiScanProgress;
   haConfigured: boolean;
   onCommand: (cmd: DeviceCommand) => Promise<ExecutedActionLog[]>;
@@ -33,20 +34,23 @@ interface DevicesTabProps {
   onProbeSingleIp: (ip: string) => Promise<{ ok: boolean; message: string; canForceAddIp?: string }>;
   onForceAddManualDevice: (ip: string, name: string, protocol: DeviceProtocol) => void;
   onUpdateDevice: (updated: SmartDevice) => void;
+  onSaveGlobalTapo: (email: string, password: string) => void;
   onDeleteDevice: (deviceId: string) => void;
   onSelectHaHubIp: (ip: string) => void;
 }
 
 const MANUAL_FORCE_OPTIONS: Array<{ label: string; protocol: DeviceProtocol; prefix: string }> = [
+  { label: '+ Smart Life/Tuya', protocol: 'tuya_lan', prefix: 'Luz Smart Life' },
+  { label: '+ TP-Link Tapo', protocol: 'tapo_lan', prefix: 'Luz Tapo' },
   { label: '+ Aire Panavox/Gree', protocol: 'gree_ac', prefix: 'Aire Acondicionado' },
   { label: '+ Aire Midea', protocol: 'midea_ac', prefix: 'Aire Acondicionado' },
   { label: '+ Foco WiZ', protocol: 'wiz_lan', prefix: 'Luz WiZ' },
-  { label: '+ Smart Life/Tuya', protocol: 'tuya_lan', prefix: 'Luz Smart Life' },
-  { label: '+ TP-Link Tapo', protocol: 'tapo_lan', prefix: 'Luz Tapo' },
   { label: '+ TP-Link Kasa', protocol: 'kasa_lan', prefix: 'Enchufe Kasa' },
-  { label: '+ Xiaomi/Yeelight', protocol: 'yeelight', prefix: 'Luz Xiaomi' },
+  { label: '+ Xiaomi Mi Home', protocol: 'miio_lan', prefix: 'Xiaomi Smart' },
+  { label: '+ Yeelight', protocol: 'yeelight', prefix: 'Luz Yeelight' },
   { label: '+ TV Samsung', protocol: 'samsung_tv', prefix: 'Samsung TV' },
   { label: '+ TV LG WebOS', protocol: 'lg_webos', prefix: 'LG TV' },
+  { label: '+ TV Sony Bravia', protocol: 'sony_bravia', prefix: 'Sony TV' },
   { label: '+ TV Panavox/Cast', protocol: 'chromecast', prefix: 'Smart TV' },
   { label: '+ Roku TV', protocol: 'roku', prefix: 'Roku TV' },
   { label: '+ Shelly', protocol: 'shelly', prefix: 'Shelly' },
@@ -54,6 +58,7 @@ const MANUAL_FORCE_OPTIONS: Array<{ label: string; protocol: DeviceProtocol; pre
 
 export const DevicesTab: React.FC<DevicesTabProps> = ({
   devices,
+  settings,
   scanProgress,
   haConfigured,
   onCommand,
@@ -61,6 +66,7 @@ export const DevicesTab: React.FC<DevicesTabProps> = ({
   onProbeSingleIp,
   onForceAddManualDevice,
   onUpdateDevice,
+  onSaveGlobalTapo,
   onDeleteDevice,
   onSelectHaHubIp,
 }) => {
@@ -114,6 +120,12 @@ export const DevicesTab: React.FC<DevicesTabProps> = ({
           ok: first.success,
           text: first.summary,
         });
+        if (first.needsKeyModal) {
+          const targetDev = devices.find((d) => d.id === cmd.deviceId);
+          if (targetDev) {
+            setEditingDevice(targetDev);
+          }
+        }
       }
     } finally {
       setBusyDeviceId(null);
@@ -235,15 +247,6 @@ export const DevicesTab: React.FC<DevicesTabProps> = ({
             <Ionicons name="add" size={18} color={Palette.textPrimary} />
             <Text style={styles.addIpText}>IP</Text>
           </Pressable>
-
-          {devices.length > 0 && (
-            <Pressable
-              onPress={() => sendDevicesToOfficialGeminiApp(devices)}
-              style={styles.geminiShareIconBtn}
-            >
-              <Ionicons name="sparkles" size={16} color={Palette.sky} />
-            </Pressable>
-          )}
         </View>
       </View>
 
@@ -308,12 +311,12 @@ export const DevicesTab: React.FC<DevicesTabProps> = ({
         {filteredDevices.length === 0 ? (
           <View style={styles.emptyBox}>
             <Ionicons name="power-outline" size={40} color={Palette.amber} />
-            <Text style={styles.emptyTitle}>Escanea tu Wi‑Fi para prender y apagar equipos</Text>
+            <Text style={styles.emptyTitle}>Escanea tu Wi‑Fi para manejar todo en CasaVoz</Text>
             <Text style={styles.emptySub}>
-              Control directo Wi‑Fi integrado para TVs Samsung, LG WebOS, Roku, Sony Bravia,
-              Chromecast/UPnP, enchufes y luces TP-Link Kasa, Shelly, Sonoff/Tasmota, WLED, Philips
-              Hue, Tuya Local, PCs Wake-on-LAN{' '}
-              {haConfigured ? 'y tu Home Assistant.' : 'y puente a Gemini / Google Home.'}
+              Control 100% dentro de esta app con claves locales para Smart Life/Tuya (v3.1-v3.5),
+              TP-Link Tapo, Xiaomi Mi Home, aires Panavox/Gree y Midea, focos WiZ, Kasa, Shelly,
+              Sonoff/Tasmota, WLED, Hue y TVs Samsung, LG, Sony, Roku y Chromecast
+              {haConfigured ? ' + tu Home Assistant.' : '.'}
             </Text>
           </View>
         ) : (
@@ -321,6 +324,7 @@ export const DevicesTab: React.FC<DevicesTabProps> = ({
             <DeviceCard
               key={dev.id}
               device={dev}
+              settings={settings}
               busy={busyDeviceId === dev.id}
               onCommand={handleCardCommand}
               onEditDevice={(d) => setEditingDevice(d)}
@@ -330,12 +334,18 @@ export const DevicesTab: React.FC<DevicesTabProps> = ({
         )}
       </ScrollView>
 
-      {/* Device Configuration & Brand Selector Modal */}
+      {/* Device Configuration, Key & Brand Selector Modal */}
       <DeviceConfigModal
         device={editingDevice}
+        settings={settings}
         visible={Boolean(editingDevice)}
         onClose={() => setEditingDevice(null)}
         onSave={onUpdateDevice}
+        onSaveGlobalTapo={onSaveGlobalTapo}
+        onPairDevice={(d) => {
+          onUpdateDevice(d);
+          handleCardCommand({ deviceId: d.id, command: 'pair' });
+        }}
         onDelete={onDeleteDevice}
       />
 

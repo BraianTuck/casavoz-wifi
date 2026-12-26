@@ -26,21 +26,28 @@ import java.io.InputStreamReader
 import java.io.OutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.MulticastSocket
 import java.net.NetworkInterface
 import java.net.Socket
+import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.channels.SelectionKey
 import java.nio.channels.Selector
 import java.nio.channels.SocketChannel
+import java.security.KeyPairGenerator
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
+import java.text.SimpleDateFormat
 import java.util.Collections
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentSkipListSet
@@ -52,6 +59,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.CRC32
 import javax.crypto.Cipher
+import javax.crypto.Mac
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 import javax.net.ssl.SSLContext
 import javax.net.ssl.X509TrustManager
@@ -678,9 +688,20 @@ class LanScannerModule : Module() {
         this[0x21] = ((checksum shr 8) and 0xFF).toByte()
       }
 
+      val tuyaUdpKey = MessageDigest.getInstance("MD5").digest("yGAdlopoPVldABfn".toByteArray(Charsets.UTF_8))
+      val tuyaV35Req = try {
+        if (localIp != "0.0.0.0") {
+          val reqJson = JSONObject().put("from", "app").put("ip", localIp).toString().toByteArray(Charsets.UTF_8)
+          packTuya6699Frame(tuyaUdpKey, 1, 0x25, reqJson)
+        } else null
+      } catch (_: Exception) { null }
+
       for (bcast in targets) {
         try { sock.send(DatagramPacket(wizPilot, wizPilot.size, bcast, 38899)) } catch (_: Exception) {}
         try { sock.send(DatagramPacket(greeScan, greeScan.size, bcast, 7000)) } catch (_: Exception) {}
+        if (tuyaV35Req != null) {
+          try { sock.send(DatagramPacket(tuyaV35Req, tuyaV35Req.size, bcast, 7000)) } catch (_: Exception) {}
+        }
         try { sock.send(DatagramPacket(kasaUdp, kasaUdp.size, bcast, 9999)) } catch (_: Exception) {}
         try { sock.send(DatagramPacket(miioHello, miioHello.size, bcast, 54321)) } catch (_: Exception) {}
         try { sock.send(DatagramPacket(lifxDiscovery, lifxDiscovery.size, bcast, 56700)) } catch (_: Exception) {}
@@ -715,25 +736,38 @@ class LanScannerModule : Module() {
               } catch (_: Exception) {}
             }
             7000 -> {
-              val txt = String(recv.data, 0, recv.length, Charsets.UTF_8)
-              try {
-                val outer = JSONObject(txt)
-                if (outer.optString("t") == "pack") {
-                  val dec = aesEcbDecryptB64(outer.optString("pack"), GREE_GENERIC_KEY)
-                  val devObj = JSONObject(dec)
-                  if (devObj.optString("t") == "dev") {
-                    val acMac = devObj.optString("mac").ifEmpty { devObj.optString("cid") }
-                    acc.protoHint = "gree_ac"
-                    acc.protoMeta = dec
-                    if (acMac.length == 12) {
-                      acc.mac = acMac.uppercase().chunked(2).joinToString(":")
-                      // Auto-bind silently so user can turn AC on/off immediately with ZERO key!
-                      autoBindGreeAc(senderIp, acMac)
+              if (
+                recv.length > 34 &&
+                recv.data[0] == 0x00.toByte() &&
+                recv.data[1] == 0x00.toByte() &&
+                recv.data[2] == 0x66.toByte() &&
+                recv.data[3] == 0x99.toByte()
+              ) {
+                // Tuya v3.5 solicited discovery response!
+                acc.protoHint = "tuya"
+                acc.openPorts.add(6668)
+                val decTxt = decryptTuya6699Discovery(recv.data, recv.length, tuyaUdpKey)
+                if (!decTxt.isNullOrBlank()) acc.protoMeta = decTxt
+              } else {
+                val txt = String(recv.data, 0, recv.length, Charsets.UTF_8)
+                try {
+                  val outer = JSONObject(txt)
+                  if (outer.optString("t") == "pack") {
+                    val dec = aesEcbDecryptB64(outer.optString("pack"), GREE_GENERIC_KEY)
+                    val devObj = JSONObject(dec)
+                    if (devObj.optString("t") == "dev") {
+                      val acMac = devObj.optString("mac").ifEmpty { devObj.optString("cid") }
+                      acc.protoHint = "gree_ac"
+                      acc.protoMeta = dec
+                      if (acMac.length == 12) {
+                        acc.mac = acMac.uppercase().chunked(2).joinToString(":")
+                        autoBindGreeAc(senderIp, acMac)
+                      }
                     }
                   }
+                } catch (_: Exception) {
+                  if (acc.protoHint.isEmpty()) acc.protoHint = "gree_ac"
                 }
-              } catch (_: Exception) {
-                if (acc.protoHint.isEmpty()) acc.protoHint = "gree_ac"
               }
             }
             9999 -> {
@@ -749,6 +783,15 @@ class LanScannerModule : Module() {
                 if (acc.protoHint.isEmpty()) {
                   acc.protoHint = "miio"
                 }
+                val did = ByteBuffer.wrap(recv.data, 8, 4).int.toLong() and 0xFFFFFFFFL
+                val tokSlice = recv.data.copyOfRange(16, 32)
+                val allFf = tokSlice.all { it == 0xFF.toByte() }
+                val allZero = tokSlice.all { it == 0x00.toByte() }
+                val meta = JSONObject().put("did", did.toString())
+                if (!allFf && !allZero) {
+                  meta.put("token", tokSlice.joinToString("") { "%02x".format(it) })
+                }
+                acc.protoMeta = meta.toString()
               }
             }
             56700 -> {
@@ -757,6 +800,15 @@ class LanScannerModule : Module() {
             6444, 20086 -> {
               acc.protoHint = "midea_ac"
               acc.openPorts.add(6444)
+              if (recv.length >= 28 && recv.data[0] == 0x5A.toByte() && recv.data[1] == 0x5A.toByte()) {
+                var mideaId = 0L
+                for (i in 0 until 6) {
+                  mideaId = mideaId or ((recv.data[20 + i].toLong() and 0xFFL) shl (i * 8))
+                }
+                if (mideaId > 0L) {
+                  acc.protoMeta = JSONObject().put("mideaId", mideaId.toString()).toString()
+                }
+              }
             }
             80 -> {
               if (recv.length >= 64) {
@@ -781,7 +833,7 @@ class LanScannerModule : Module() {
 
   /**
    * Passive UDP listener on ports 6666 & 6667 (Tuya / Smart Life continuous Wi-Fi heartbeat)
-   * and 4002 (Govee scan reply). Catches sleeping 2.4GHz Tuya bulbs, plugs, and ACs!
+   * and 4002 (Govee scan reply). Catches sleeping 2.4GHz Tuya bulbs, plugs, and ACs (v3.1 - v3.5)!
    */
   private fun listenPassiveTuyaAndGoveeUdp(
     hosts: ConcurrentHashMap<String, HostAccumulator>,
@@ -819,7 +871,16 @@ class LanScannerModule : Module() {
             if (acc.protoHint.isEmpty()) acc.protoHint = "tuya"
             acc.openPorts.add(6668)
 
-            if (port == 6666 && recv.length > 28) {
+            if (
+              recv.length > 34 &&
+              recv.data[0] == 0x00.toByte() &&
+              recv.data[1] == 0x00.toByte() &&
+              recv.data[2] == 0x66.toByte() &&
+              recv.data[3] == 0x99.toByte()
+            ) {
+              val decTxt = decryptTuya6699Discovery(recv.data, recv.length, tuyaUdpKey)
+              if (!decTxt.isNullOrBlank()) acc.protoMeta = decTxt
+            } else if (port == 6666 && recv.length > 28) {
               val jsonTxt = String(recv.data, 20, recv.length - 28, Charsets.UTF_8)
               if (jsonTxt.startsWith("{")) acc.protoMeta = jsonTxt
             } else if (port == 6667 && recv.length > 28) {
@@ -1705,9 +1766,319 @@ class LanScannerModule : Module() {
     }
   }
 
-  private fun md5Hex(input: ByteArray): String {
-    val digest = MessageDigest.getInstance("MD5").digest(input)
-    return digest.joinToString("") { "%02x".format(it) }
+  private fun md5Bytes(input: ByteArray): ByteArray =
+    MessageDigest.getInstance("MD5").digest(input)
+
+  private fun md5Hex(input: ByteArray): String =
+    md5Bytes(input).joinToString("") { "%02x".format(it) }
+
+  private fun sha1Bytes(input: ByteArray): ByteArray =
+    MessageDigest.getInstance("SHA-1").digest(input)
+
+  private fun sha256Bytes(input: ByteArray): ByteArray =
+    MessageDigest.getInstance("SHA-256").digest(input)
+
+  private fun hmacSha256(key: ByteArray, data: ByteArray): ByteArray {
+    val mac = Mac.getInstance("HmacSHA256")
+    mac.init(SecretKeySpec(key, "HmacSHA256"))
+    return mac.doFinal(data)
+  }
+
+  private fun hexToBytes(hex: String): ByteArray {
+    val clean = hex.trim().replace(Regex("[^0-9A-Fa-f]"), "")
+    val out = ByteArray(clean.length / 2)
+    for (i in out.indices) {
+      out[i] = clean.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+    }
+    return out
+  }
+
+  private fun bytesToHexUpper(bytes: ByteArray): String =
+    bytes.joinToString("") { "%02X".format(it) }
+
+  private fun packTuya6699Frame(key: ByteArray, seq: Int, cmd: Int, plain: ByteArray): ByteArray {
+    val iv = ByteArray(12).also { SecureRandom().nextBytes(it) }
+    val bodyLen = 12 + plain.size + 16
+    val header = ByteBuffer.allocate(18).apply {
+      putInt(0x00006699)
+      putShort(0)
+      putInt(seq)
+      putInt(cmd)
+      putInt(bodyLen)
+    }.array()
+
+    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+    cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, iv))
+    cipher.updateAAD(header.copyOfRange(4, 18))
+    val encAndTag = cipher.doFinal(plain)
+
+    return ByteBuffer.allocate(18 + 12 + encAndTag.size + 4).apply {
+      put(header)
+      put(iv)
+      put(encAndTag)
+      putInt(0x00009966.toInt())
+    }.array()
+  }
+
+  private fun decryptTuya6699Discovery(buf: ByteArray, length: Int, key: ByteArray): String? {
+    return try {
+      if (length < 38) return null
+      val aad = buf.copyOfRange(4, 18)
+      val iv = buf.copyOfRange(18, 30)
+      val cipherAndTag = buf.copyOfRange(30, length - 4)
+      val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+      cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, iv))
+      cipher.updateAAD(aad)
+      val plain = cipher.doFinal(cipherAndTag)
+      val str = String(plain, Charsets.UTF_8)
+      val braceIdx = str.indexOf('{')
+      if (braceIdx >= 0) str.substring(braceIdx) else null
+    } catch (_: Exception) {
+      null
+    }
+  }
+
+  private fun readTuya55AAFrame(din: DataInputStream): Pair<Int, ByteArray>? {
+    val prefix = din.readInt()
+    if (prefix != 0x000055AA) return null
+    din.readInt() // seq
+    val cmd = din.readInt()
+    val len = din.readInt()
+    if (len < 8 || len > 65536) return null
+    val rest = ByteArray(len)
+    din.readFully(rest)
+    return Pair(cmd, rest)
+  }
+
+  private fun readTuya6699Frame(din: DataInputStream, key: ByteArray): Pair<Int, ByteArray>? {
+    val prefix = din.readInt()
+    if (prefix != 0x00006699) return null
+    val reserved = din.readShort()
+    val seq = din.readInt()
+    val cmd = din.readInt()
+    val len = din.readInt()
+    if (len < 28 || len > 65536) return null
+    val body = ByteArray(len)
+    din.readFully(body)
+    din.readInt() // 0x00009966 footer
+
+    val aad = ByteBuffer.allocate(14).apply {
+      putShort(reserved)
+      putInt(seq)
+      putInt(cmd)
+      putInt(len)
+    }.array()
+    val iv = body.copyOfRange(0, 12)
+    val cipherAndTag = body.copyOfRange(12, len)
+    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+    cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, iv))
+    cipher.updateAAD(aad)
+    return Pair(cmd, cipher.doFinal(cipherAndTag))
+  }
+
+  private fun buildTuya55AAHmacPacket(
+    hmacKey: ByteArray,
+    seq: Int,
+    cmd: Int,
+    payload: ByteArray
+  ): ByteArray {
+    val lengthField = payload.size + 36
+    val preMac = ByteBuffer.allocate(16 + payload.size).apply {
+      putInt(0x000055AA)
+      putInt(seq)
+      putInt(cmd)
+      putInt(lengthField)
+      put(payload)
+    }.array()
+    val mac = hmacSha256(hmacKey, preMac)
+    return ByteBuffer.allocate(preMac.size + 36).apply {
+      put(preMac)
+      put(mac)
+      putInt(0x0000AA55.toInt())
+    }.array()
+  }
+
+  private fun tryTuyaSingleVersion(
+    ip: String,
+    cleanId: String,
+    keyBytes: ByteArray,
+    cleanKeyStr: String,
+    dpsJson: String,
+    ver: String
+  ): Map<String, Any> {
+    var sock: Socket? = null
+    return try {
+      sock = Socket()
+      sock.connect(InetSocketAddress(ip, 6668), 2200)
+      sock.soTimeout = 2200
+      val out = sock.getOutputStream()
+      val din = DataInputStream(sock.getInputStream())
+      val epochSec = System.currentTimeMillis() / 1000
+
+      if (ver == "3.4") {
+        val ecbEnc = Cipher.getInstance("AES/ECB/PKCS5Padding").apply {
+          init(Cipher.ENCRYPT_MODE, SecretKeySpec(keyBytes, "AES"))
+        }
+        val ecbDec = Cipher.getInstance("AES/ECB/PKCS5Padding").apply {
+          init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"))
+        }
+        val clientNonce = ByteArray(16).also { SecureRandom().nextBytes(it) }
+        out.write(buildTuya55AAHmacPacket(keyBytes, 1, 0x03, ecbEnc.doFinal(clientNonce)))
+        out.flush()
+
+        val resp = readTuya55AAFrame(din)
+          ?: return mapOf("ok" to false, "message" to "Sin respuesta handshake Tuya 3.4")
+        val frameBody = resp.second
+        if (frameBody.size < 4 + 48 + 36) {
+          return mapOf("ok" to false, "message" to "Clave Local Tuya o versión 3.4 rechazada")
+        }
+        val encResp = frameBody.copyOfRange(4, frameBody.size - 36)
+        val decResp = ecbDec.doFinal(encResp)
+        val devNonce = decResp.copyOfRange(0, 16)
+        val expectedHmac = hmacSha256(keyBytes, clientNonce)
+        if (!decResp.copyOfRange(16, 48).contentEquals(expectedHmac)) {
+          return mapOf("ok" to false, "message" to "Local Key incorrecta en Tuya 3.4")
+        }
+
+        val finishCipher = ecbEnc.doFinal(hmacSha256(keyBytes, devNonce))
+        out.write(buildTuya55AAHmacPacket(keyBytes, 2, 0x05, finishCipher))
+        out.flush()
+
+        val xored = ByteArray(16) { i -> (clientNonce[i].toInt() xor devNonce[i].toInt()).toByte() }
+        val rawEcb = Cipher.getInstance("AES/ECB/NoPadding").apply {
+          init(Cipher.ENCRYPT_MODE, SecretKeySpec(keyBytes, "AES"))
+        }
+        val sessionKey = rawEcb.doFinal(xored)
+
+        val ctrlJson = JSONObject().apply {
+          put("protocol", 5)
+          put("t", epochSec)
+          put("data", JSONObject().put("dps", JSONObject(dpsJson)))
+        }.toString().toByteArray(Charsets.UTF_8)
+
+        val plainBlock = ByteArrayOutputStream().apply {
+          write("3.4".toByteArray(Charsets.UTF_8))
+          write(ByteArray(12))
+          write(ctrlJson)
+        }.toByteArray()
+
+        val sessCipher = Cipher.getInstance("AES/ECB/PKCS5Padding").apply {
+          init(Cipher.ENCRYPT_MODE, SecretKeySpec(sessionKey, "AES"))
+        }
+        out.write(buildTuya55AAHmacPacket(sessionKey, 3, 0x0D, sessCipher.doFinal(plainBlock)))
+        out.flush()
+        try { readTuya55AAFrame(din) } catch (_: Exception) {}
+        return mapOf("ok" to true, "token" to "3.4", "message" to "Tuya 3.4 controlado en $ip")
+      }
+
+      if (ver == "3.5") {
+        val clientNonce = ByteArray(16).also { SecureRandom().nextBytes(it) }
+        out.write(packTuya6699Frame(keyBytes, 1, 0x03, clientNonce))
+        out.flush()
+
+        val resp = readTuya6699Frame(din, keyBytes)
+          ?: return mapOf("ok" to false, "message" to "Sin respuesta handshake Tuya 3.5")
+        val rawPlain = resp.second
+        val payload = if (rawPlain.size >= 52) rawPlain.copyOfRange(4, 52) else rawPlain
+        if (payload.size < 48) {
+          return mapOf("ok" to false, "message" to "Respuesta inválida Tuya 3.5")
+        }
+        val devNonce = payload.copyOfRange(0, 16)
+        if (!payload.copyOfRange(16, 48).contentEquals(hmacSha256(keyBytes, clientNonce))) {
+          return mapOf("ok" to false, "message" to "Local Key incorrecta en Tuya 3.5")
+        }
+
+        out.write(packTuya6699Frame(keyBytes, 2, 0x05, hmacSha256(keyBytes, devNonce)))
+        out.flush()
+
+        val xored = ByteArray(16) { i -> (clientNonce[i].toInt() xor devNonce[i].toInt()).toByte() }
+        val gcmDerive = Cipher.getInstance("AES/GCM/NoPadding").apply {
+          init(
+            Cipher.ENCRYPT_MODE,
+            SecretKeySpec(keyBytes, "AES"),
+            GCMParameterSpec(128, clientNonce.copyOfRange(0, 12))
+          )
+        }
+        val sessionKey = gcmDerive.doFinal(xored).copyOfRange(0, 16)
+
+        val ctrlJson = JSONObject().apply {
+          put("protocol", 5)
+          put("t", epochSec)
+          put("data", JSONObject().put("dps", JSONObject(dpsJson)))
+        }.toString().toByteArray(Charsets.UTF_8)
+
+        val plainBlock = ByteArrayOutputStream().apply {
+          write("3.5".toByteArray(Charsets.UTF_8))
+          write(ByteArray(12))
+          write(ctrlJson)
+        }.toByteArray()
+
+        out.write(packTuya6699Frame(sessionKey, 3, 0x0D, plainBlock))
+        out.flush()
+        try { readTuya6699Frame(din, sessionKey) } catch (_: Exception) {}
+        return mapOf("ok" to true, "token" to "3.5", "message" to "Tuya 3.5 controlado en $ip")
+      }
+
+      // Version 3.1 or 3.3
+      val isQuery = dpsJson.isBlank()
+      val cmdInt = if (isQuery) 0x0A else 0x07
+      val ts = epochSec.toString()
+      val innerJson = if (isQuery) {
+        JSONObject().put("gwId", cleanId).put("devId", cleanId).put("uid", cleanId).put("t", ts).toString()
+      } else {
+        JSONObject().put("devId", cleanId).put("uid", cleanId).put("t", ts).put("dps", JSONObject(dpsJson)).toString()
+      }
+
+      val cipher = Cipher.getInstance("AES/ECB/PKCS5Padding").apply {
+        init(Cipher.ENCRYPT_MODE, SecretKeySpec(keyBytes, "AES"))
+      }
+      val encrypted = cipher.doFinal(innerJson.toByteArray(Charsets.UTF_8))
+      val payloadBytes: ByteArray = if (ver == "3.1" && !isQuery) {
+        val b64 = Base64.encodeToString(encrypted, Base64.NO_WRAP)
+        val sigMid = md5Hex("data=$b64||lpv=3.1||$cleanKeyStr".toByteArray(Charsets.UTF_8)).substring(8, 24)
+        ("3.1$sigMid$b64").toByteArray(Charsets.UTF_8)
+      } else if (!isQuery) {
+        ByteArrayOutputStream().apply {
+          write("3.3".toByteArray(Charsets.UTF_8))
+          write(ByteArray(12))
+          write(encrypted)
+        }.toByteArray()
+      } else {
+        encrypted
+      }
+
+      val preCrc = ByteBuffer.allocate(16 + payloadBytes.size).apply {
+        putInt(0x000055AA)
+        putInt(1)
+        putInt(cmdInt)
+        putInt(payloadBytes.size + 8)
+        put(payloadBytes)
+      }.array()
+      val crc = CRC32().apply { update(preCrc) }
+      val packet = ByteBuffer.allocate(preCrc.size + 8).apply {
+        put(preCrc)
+        putInt(crc.value.toInt())
+        putInt(0x0000AA55.toInt())
+      }.array()
+
+      out.write(packet)
+      out.flush()
+
+      sock.soTimeout = 900
+      val ack = try { readTuya55AAFrame(din) } catch (_: Exception) { null }
+      if (ack != null && ack.second.size >= 12) {
+        val retCode = ByteBuffer.wrap(ack.second, 0, 4).int
+        if (retCode != 0) {
+          return mapOf("ok" to false, "message" to "Tuya $ver devolvió código $retCode (revisa Local Key o versión)")
+        }
+      }
+
+      mapOf("ok" to true, "token" to ver, "message" to "Comando Tuya ($ver) ejecutado en $ip")
+    } catch (e: Exception) {
+      mapOf("ok" to false, "message" to "Error Tuya $ver ($ip:6668): ${e.message ?: "fallo TCP"}")
+    } finally {
+      try { sock?.close() } catch (_: Exception) {}
+    }
   }
 
   private fun executeTuyaLocalCommand(
@@ -1723,90 +2094,666 @@ class LanScannerModule : Module() {
     if (cleanId.isEmpty() || cleanKey.length != 16) {
       return mapOf(
         "ok" to false,
-        "message" to "Sin clave local Tuya"
+        "message" to "Falta configurar el Device ID y la Local Key (16 caracteres) del equipo Tuya."
       )
     }
-
-    val isQuery = dpsJson.isBlank()
-    val cmdInt = if (isQuery) 0x0A else 0x07
-    val ts = (System.currentTimeMillis() / 1000).toString()
-
-    val innerJson = if (isQuery) {
-      JSONObject().apply {
-        put("gwId", cleanId)
-        put("devId", cleanId)
-        put("uid", cleanId)
-        put("t", ts)
-      }.toString()
+    val keyBytes = cleanKey.toByteArray(Charsets.UTF_8)
+    val requested = version.trim().ifEmpty { "auto" }
+    val candidates = if (requested == "auto") {
+      listOf("3.3", "3.4", "3.5", "3.1")
     } else {
-      JSONObject().apply {
-        put("devId", cleanId)
-        put("uid", cleanId)
-        put("t", ts)
-        put("dps", JSONObject(dpsJson))
-      }.toString()
+      listOf(requested) + listOf("3.3", "3.4", "3.5", "3.1").filter { it != requested }
     }
 
-    var sock: Socket? = null
-    return try {
-      val keySpec = SecretKeySpec(cleanKey.toByteArray(Charsets.UTF_8), "AES")
-      val cipher = Cipher.getInstance("AES/ECB/PKCS5Padding")
-      cipher.init(Cipher.ENCRYPT_MODE, keySpec)
-      val encrypted = cipher.doFinal(innerJson.toByteArray(Charsets.UTF_8))
+    var lastErr: Map<String, Any> = mapOf("ok" to false, "message" to "No respondió en TCP :6668")
+    for (ver in candidates) {
+      val res = tryTuyaSingleVersion(ip, cleanId, keyBytes, cleanKey, dpsJson, ver)
+      if (res["ok"] == true) return res
+      lastErr = res
+    }
+    return lastErr
+  }
 
-      val payloadBytes: ByteArray = if (version == "3.1" && !isQuery) {
-        val b64 = Base64.encodeToString(encrypted, Base64.NO_WRAP)
-        val sigFull = md5Hex("data=$b64||lpv=3.1||$cleanKey".toByteArray(Charsets.UTF_8))
-        val sigMid = sigFull.substring(8, 24)
-        ("3.1$sigMid$b64").toByteArray(Charsets.UTF_8)
-      } else if (!isQuery) {
-        val out = ByteArrayOutputStream()
-        out.write("3.3".toByteArray(Charsets.UTF_8))
-        out.write(ByteArray(12))
-        out.write(encrypted)
-        out.toByteArray()
-      } else {
-        encrypted
+  private fun tuyaCloudBaseUrl(region: String): String = when (region.trim().lowercase()) {
+    "eu" -> "https://openapi.tuyaeu.com"
+    "cn" -> "https://openapi.tuyacn.com"
+    "in" -> "https://openapi.tuyain.com"
+    else -> "https://openapi.tuyaus.com"
+  }
+
+  private fun tuyaOpenApiRequest(
+    baseUrl: String,
+    accessId: String,
+    accessSecret: String,
+    method: String,
+    pathWithQuery: String,
+    bodyStr: String = "",
+    accessToken: String = ""
+  ): JSONObject {
+    val t = System.currentTimeMillis().toString()
+    val nonce = UUID.randomUUID().toString().replace("-", "")
+    val bodyHash = sha256Bytes(bodyStr.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+    val stringToSign = "$method\n$bodyHash\n\n$pathWithQuery"
+    val signPayload = if (accessToken.isEmpty()) {
+      accessId + t + nonce + stringToSign
+    } else {
+      accessId + accessToken + t + nonce + stringToSign
+    }
+    val sign = bytesToHexUpper(
+      hmacSha256(accessSecret.toByteArray(Charsets.UTF_8), signPayload.toByteArray(Charsets.UTF_8))
+    )
+
+    val conn = (URL(baseUrl + pathWithQuery).openConnection() as HttpURLConnection).apply {
+      requestMethod = method
+      connectTimeout = 5000
+      readTimeout = 5000
+      setRequestProperty("client_id", accessId)
+      setRequestProperty("sign", sign)
+      setRequestProperty("t", t)
+      setRequestProperty("nonce", nonce)
+      setRequestProperty("sign_method", "HMAC-SHA256")
+      if (accessToken.isNotEmpty()) {
+        setRequestProperty("access_token", accessToken)
       }
+      if (bodyStr.isNotEmpty()) {
+        doOutput = true
+        setRequestProperty("Content-Type", "application/json")
+        outputStream.use { it.write(bodyStr.toByteArray(Charsets.UTF_8)) }
+      }
+    }
 
-      val totalBodyLen = payloadBytes.size + 8
-      val preCrc = ByteBuffer.allocate(16 + payloadBytes.size)
-      preCrc.putInt(0x000055AA)
-      preCrc.putInt(1)
-      preCrc.putInt(cmdInt)
-      preCrc.putInt(totalBodyLen)
-      preCrc.put(payloadBytes)
+    val code = conn.responseCode
+    val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+    val txt = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: "{}"
+    conn.disconnect()
+    return JSONObject(txt)
+  }
 
-      val crc = CRC32()
-      crc.update(preCrc.array())
+  private fun executeTuyaFetchCloudKeys(
+    rawAccessId: String,
+    rawSecret: String,
+    region: String
+  ): Map<String, Any> {
+    val accessId = rawAccessId.trim()
+    val secret = rawSecret.trim()
+    if (accessId.isEmpty() || secret.isEmpty()) {
+      return mapOf("ok" to false, "message" to "Ingresa tu Access ID y Access Secret de Tuya IoT.")
+    }
 
-      val packet = ByteBuffer.allocate(16 + payloadBytes.size + 8)
-      packet.put(preCrc.array())
-      packet.putInt(crc.value.toInt())
-      packet.putInt(0x0000AA55)
+    return try {
+      val base = tuyaCloudBaseUrl(region)
+      val tokJson = tuyaOpenApiRequest(base, accessId, secret, "GET", "/v1.0/token?grant_type=1")
+      if (!tokJson.optBoolean("success")) {
+        return mapOf(
+          "ok" to false,
+          "message" to "Tuya rechazó credenciales (${tokJson.optString("msg", "verifica Región / Access ID")})"
+        )
+      }
+      val token = tokJson.optJSONObject("result")?.optString("access_token") ?: ""
+      val outArr = JSONArray()
+      val seenIds = HashSet<String>()
 
-      sock = Socket()
-      sock.connect(InetSocketAddress(ip, 6668), 2400)
-      sock.soTimeout = 2200
-      val out = sock.getOutputStream()
-      out.write(packet.array())
-      out.flush()
+      for (endpoint in listOf(
+        "/v1.0/iot-01/associated-users/devices?size=100",
+        "/v1.0/iot-03/devices?size=100"
+      )) {
+        try {
+          val devJson = tuyaOpenApiRequest(base, accessId, secret, "GET", endpoint, "", token)
+          val resObj = devJson.optJSONObject("result")
+          val list = resObj?.optJSONArray("devices")
+            ?: resObj?.optJSONArray("list")
+            ?: devJson.optJSONArray("result")
+          if (list != null) {
+            for (i in 0 until list.length()) {
+              val d = list.optJSONObject(i) ?: continue
+              val id = d.optString("id")
+              val lk = d.optString("local_key")
+              if (id.isNotEmpty() && seenIds.add(id)) {
+                outArr.put(
+                  JSONObject()
+                    .put("id", id)
+                    .put("name", d.optString("name"))
+                    .put("localKey", lk)
+                    .put("category", d.optString("category"))
+                    .put("online", d.optBoolean("online", true))
+                )
+              }
+            }
+          }
+        } catch (_: Exception) {}
+      }
 
       mapOf(
         "ok" to true,
-        "response" to "",
-        "message" to "Comando enviado a Tuya ($ip)"
+        "response" to outArr.toString(),
+        "message" to "Se importaron ${outArr.length()} equipos y claves Local Key desde tu cuenta Tuya."
       )
     } catch (e: Exception) {
-      mapOf(
-        "ok" to false,
-        "message" to "Error Tuya ($ip:6668): ${e.message ?: "fallo TCP"}"
-      )
-    } finally {
-      try {
-        sock?.close()
-      } catch (_: Exception) {
+      mapOf("ok" to false, "message" to "Error conectando a Tuya IoT: ${e.message}")
+    }
+  }
+
+  private fun executeTuyaCloudCommand(
+    rawAccessId: String,
+    rawSecret: String,
+    region: String,
+    deviceId: String,
+    commandsJsonArray: String
+  ): Map<String, Any> {
+    val accessId = rawAccessId.trim()
+    val secret = rawSecret.trim()
+    val cleanId = deviceId.trim()
+    if (accessId.isEmpty() || secret.isEmpty() || cleanId.isEmpty()) {
+      return mapOf("ok" to false, "message" to "Faltan credenciales Tuya o Device ID.")
+    }
+    return try {
+      val base = tuyaCloudBaseUrl(region)
+      val tokJson = tuyaOpenApiRequest(base, accessId, secret, "GET", "/v1.0/token?grant_type=1")
+      val token = tokJson.optJSONObject("result")?.optString("access_token") ?: ""
+      if (token.isEmpty()) {
+        return mapOf("ok" to false, "message" to "No se pudo autenticar en Tuya API (${tokJson.optString("msg")})")
       }
+      val body = JSONObject().put("commands", JSONArray(commandsJsonArray)).toString()
+      val cmdRes = tuyaOpenApiRequest(
+        base,
+        accessId,
+        secret,
+        "POST",
+        "/v1.0/iot-03/devices/$cleanId/commands",
+        body,
+        token
+      )
+      if (cmdRes.optBoolean("success")) {
+        mapOf("ok" to true, "message" to "Orden ejecutada en equipo Smart Life / Tuya")
+      } else {
+        mapOf("ok" to false, "message" to "Tuya API: ${cmdRes.optString("msg", "comando rechazado")}")
+      }
+    } catch (e: Exception) {
+      mapOf("ok" to false, "message" to "Error Tuya API: ${e.message}")
+    }
+  }
+
+  private fun httpPostBinary(
+    urlStr: String,
+    body: ByteArray,
+    cookie: String? = null,
+    contentType: String = "application/octet-stream"
+  ): Triple<Int, String?, ByteArray> {
+    val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+      requestMethod = "POST"
+      connectTimeout = 2500
+      readTimeout = 2500
+      doOutput = true
+      setRequestProperty("Content-Type", contentType)
+      if (!cookie.isNullOrBlank()) {
+        setRequestProperty("Cookie", cookie)
+      }
+    }
+    conn.outputStream.use { it.write(body) }
+    val status = conn.responseCode
+    val setCookieHeader = conn.headerFields["Set-Cookie"]
+      ?.firstOrNull { it.contains("TP_SESSIONID=") }
+      ?.substringBefore(";")
+    val stream = if (status in 200..299) conn.inputStream else conn.errorStream
+    val respBytes = stream?.use { it.readBytes() } ?: ByteArray(0)
+    conn.disconnect()
+    return Triple(status, setCookieHeader, respBytes)
+  }
+
+  private fun tryTapoKlap(
+    ip: String,
+    email: String,
+    password: String,
+    payloadJson: String
+  ): Map<String, Any>? {
+    val localSeed = ByteArray(16).also { SecureRandom().nextBytes(it) }
+    val (st1, cookieHeader, resp1) = try {
+      httpPostBinary("http://$ip/app/handshake1", localSeed)
+    } catch (_: Exception) {
+      return null
+    }
+    if (st1 != 200 || resp1.size < 48) return null
+
+    val sessionCookie = cookieHeader ?: ""
+    val remoteSeed = resp1.copyOfRange(0, 16)
+    val serverHash = resp1.copyOfRange(16, 48)
+
+    val candidateHashes = listOf(
+      sha256Bytes(sha1Bytes(email.toByteArray(Charsets.UTF_8)) + sha1Bytes(password.toByteArray(Charsets.UTF_8))),
+      sha256Bytes(sha1Bytes(email.lowercase().toByteArray(Charsets.UTF_8)) + sha1Bytes(password.toByteArray(Charsets.UTF_8))),
+      md5Bytes(email.toByteArray(Charsets.UTF_8)) + md5Bytes(password.toByteArray(Charsets.UTF_8)),
+      md5Bytes(email.lowercase().toByteArray(Charsets.UTF_8)) + md5Bytes(password.toByteArray(Charsets.UTF_8)),
+      sha256Bytes(sha1Bytes(ByteArray(0)) + sha1Bytes(ByteArray(0))),
+      sha256Bytes(
+        sha1Bytes("test@tp-link.net".toByteArray(Charsets.UTF_8)) +
+          sha1Bytes("test".toByteArray(Charsets.UTF_8))
+      )
+    )
+
+    val matchedAuth = candidateHashes.firstOrNull { cand ->
+      sha256Bytes(localSeed + remoteSeed + cand).contentEquals(serverHash)
+    } ?: return mapOf(
+      "ok" to false,
+      "message" to "Email o contraseña de TP-Link Tapo incorrectos para $ip."
+    )
+
+    val clientHash = sha256Bytes(remoteSeed + localSeed + matchedAuth)
+    val (st2, _, _) = httpPostBinary("http://$ip/app/handshake2", clientHash, sessionCookie)
+    if (st2 != 200) {
+      return mapOf("ok" to false, "message" to "Tapo rechazó handshake2 (HTTP $st2).")
+    }
+
+    val seedBlock = localSeed + remoteSeed + matchedAuth
+    val lsk = sha256Bytes("lsk".toByteArray(Charsets.UTF_8) + seedBlock).copyOfRange(0, 16)
+    val ivFull = sha256Bytes("iv".toByteArray(Charsets.UTF_8) + seedBlock)
+    val ivPrefix = ivFull.copyOfRange(0, 12)
+    val seq = ByteBuffer.wrap(ivFull, 28, 4).int + 1
+    val ldk = sha256Bytes("ldk".toByteArray(Charsets.UTF_8) + seedBlock).copyOfRange(0, 28)
+
+    val seqBytes = ByteBuffer.allocate(4).putInt(seq).array()
+    val ivSeq = ivPrefix + seqBytes
+
+    val encCipher = Cipher.getInstance("AES/CBC/PKCS5Padding").apply {
+      init(Cipher.ENCRYPT_MODE, SecretKeySpec(lsk, "AES"), IvParameterSpec(ivSeq))
+    }
+    val cipherPayload = encCipher.doFinal(payloadJson.toByteArray(Charsets.UTF_8))
+    val sig = sha256Bytes(ldk + seqBytes + cipherPayload)
+
+    val (stReq, _, respReq) = httpPostBinary(
+      "http://$ip/app/request?seq=$seq",
+      sig + cipherPayload,
+      sessionCookie
+    )
+    if (stReq != 200 || respReq.size <= 32) {
+      return mapOf("ok" to false, "message" to "Tapo KLAP error HTTP $stReq")
+    }
+
+    val decCipher = Cipher.getInstance("AES/CBC/PKCS5Padding").apply {
+      init(Cipher.DECRYPT_MODE, SecretKeySpec(lsk, "AES"), IvParameterSpec(ivSeq))
+    }
+    val decStr = String(decCipher.doFinal(respReq.copyOfRange(32, respReq.size)), Charsets.UTF_8)
+    val decObj = JSONObject(decStr)
+    val errCode = decObj.optInt("error_code", -1)
+    return if (errCode == 0) {
+      mapOf("ok" to true, "response" to decStr, "message" to "TP-Link Tapo controlado localmente ($ip)")
+    } else {
+      mapOf("ok" to false, "message" to "Tapo devolvió código $errCode")
+    }
+  }
+
+  private fun tryTapoSecurePassthrough(
+    ip: String,
+    email: String,
+    password: String,
+    payloadJson: String
+  ): Map<String, Any> {
+    return try {
+      val kpg = KeyPairGenerator.getInstance("RSA")
+      kpg.initialize(1024)
+      val kp = kpg.generateKeyPair()
+      val pubB64 = Base64.encodeToString(kp.public.encoded, Base64.NO_WRAP)
+      val pem = "-----BEGIN PUBLIC KEY-----\n$pubB64\n-----END PUBLIC KEY-----\n"
+
+      val hsBody = JSONObject()
+        .put("method", "handshake")
+        .put("params", JSONObject().put("key", pem))
+        .toString()
+        .toByteArray(Charsets.UTF_8)
+
+      val (stHs, cookieHeader, respHsBytes) = httpPostBinary(
+        "http://$ip/app",
+        hsBody,
+        null,
+        "application/json"
+      )
+      if (stHs != 200) {
+        return mapOf("ok" to false, "message" to "Tapo ($ip) no respondió en KLAP ni Passthrough (HTTP $stHs)")
+      }
+      val hsJson = JSONObject(String(respHsBytes, Charsets.UTF_8))
+      val encKeyB64 = hsJson.optJSONObject("result")?.optString("key") ?: ""
+      if (encKeyB64.isEmpty()) {
+        return mapOf("ok" to false, "message" to "Tapo no entregó llave de sesión (activa 'Compatibilidad con terceros' en la app Tapo si es P110).")
+      }
+
+      val rsaDec = Cipher.getInstance("RSA/ECB/PKCS1Padding").apply {
+        init(Cipher.DECRYPT_MODE, kp.private)
+      }
+      val keyAndIv = rsaDec.doFinal(Base64.decode(encKeyB64, Base64.DEFAULT))
+      val aesKey = SecretKeySpec(keyAndIv.copyOfRange(0, 16), "AES")
+      val aesIv = IvParameterSpec(keyAndIv.copyOfRange(16, 32))
+
+      fun passthroughCall(url: String, innerJson: String): JSONObject {
+        val enc = Cipher.getInstance("AES/CBC/PKCS5Padding").apply {
+          init(Cipher.ENCRYPT_MODE, aesKey, aesIv)
+        }.doFinal(innerJson.toByteArray(Charsets.UTF_8))
+        val outer = JSONObject()
+          .put("method", "securePassthrough")
+          .put("params", JSONObject().put("request", Base64.encodeToString(enc, Base64.NO_WRAP)))
+          .toString()
+          .toByteArray(Charsets.UTF_8)
+        val (_, _, rBytes) = httpPostBinary(url, outer, cookieHeader, "application/json")
+        val rOuter = JSONObject(String(rBytes, Charsets.UTF_8))
+        val rEncB64 = rOuter.optJSONObject("result")?.optString("response") ?: ""
+        if (rEncB64.isEmpty()) return rOuter
+        val rDec = Cipher.getInstance("AES/CBC/PKCS5Padding").apply {
+          init(Cipher.DECRYPT_MODE, aesKey, aesIv)
+        }.doFinal(Base64.decode(rEncB64, Base64.DEFAULT))
+        return JSONObject(String(rDec, Charsets.UTF_8))
+      }
+
+      val sha1UserHex = sha1Bytes(email.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+      val loginInner = JSONObject()
+        .put("method", "login_device")
+        .put(
+          "params",
+          JSONObject()
+            .put("username", Base64.encodeToString(sha1UserHex.toByteArray(Charsets.UTF_8), Base64.NO_WRAP))
+            .put("password", Base64.encodeToString(password.toByteArray(Charsets.UTF_8), Base64.NO_WRAP))
+        )
+        .put("requestTimeMils", System.currentTimeMillis())
+        .toString()
+
+      val loginResp = passthroughCall("http://$ip/app", loginInner)
+      val token = loginResp.optJSONObject("result")?.optString("token") ?: ""
+      if (token.isEmpty()) {
+        return mapOf("ok" to false, "message" to "Credenciales Tapo rechazadas (verifica tu email y contraseña de Tapo).")
+      }
+
+      val cmdResp = passthroughCall("http://$ip/app?token=$token", payloadJson)
+      if (cmdResp.optInt("error_code", -1) == 0) {
+        mapOf("ok" to true, "response" to cmdResp.toString(), "message" to "TP-Link Tapo controlado localmente ($ip)")
+      } else {
+        mapOf("ok" to false, "message" to "Tapo devolvió error ${cmdResp.optInt("error_code")}")
+      }
+    } catch (e: Exception) {
+      mapOf("ok" to false, "message" to "Error conectando con Tapo ($ip): ${e.message}")
+    }
+  }
+
+  private fun executeTapoCommand(
+    rawIp: String,
+    rawEmail: String,
+    rawPassword: String,
+    payloadJson: String
+  ): Map<String, Any> {
+    val ip = rawIp.trim()
+    val email = rawEmail.trim()
+    val password = rawPassword
+    if (email.isEmpty() || password.isEmpty()) {
+      return mapOf(
+        "ok" to false,
+        "message" to "Configura tu Email y Contraseña de TP-Link Tapo para controlarlo directo."
+      )
+    }
+    val klapRes = tryTapoKlap(ip, email, password, payloadJson)
+    if (klapRes != null) return klapRes
+    return tryTapoSecurePassthrough(ip, email, password, payloadJson)
+  }
+
+  private fun executeMiioCommand(
+    rawIp: String,
+    rawTokenHex: String,
+    method: String,
+    paramsJsonArray: String
+  ): Map<String, Any> {
+    val ip = rawIp.trim()
+    val cleanHex = rawTokenHex.trim().replace(Regex("[^0-9A-Fa-f]"), "")
+    if (cleanHex.length != 32) {
+      return mapOf(
+        "ok" to false,
+        "message" to "Ingresa el Token Xiaomi Mi Home de 32 caracteres hexadecimales."
+      )
+    }
+    val tokenBytes = hexToBytes(cleanHex)
+    var sock: DatagramSocket? = null
+    return try {
+      sock = DatagramSocket()
+      sock.soTimeout = 1800
+      val addr = InetAddress.getByName(ip)
+
+      val hello = ByteArray(32) { idx ->
+        when (idx) {
+          0 -> 0x21.toByte()
+          1 -> 0x31.toByte()
+          2 -> 0x00.toByte()
+          3 -> 0x20.toByte()
+          else -> 0xFF.toByte()
+        }
+      }
+      sock.send(DatagramPacket(hello, hello.size, addr, 54321))
+      val hBuf = ByteArray(64)
+      val hPkt = DatagramPacket(hBuf, hBuf.size)
+      sock.receive(hPkt)
+      if (hPkt.length < 32) {
+        return mapOf("ok" to false, "message" to "Respuesta corta de Xiaomi ($ip:54321)")
+      }
+
+      val didBytes = hPkt.data.copyOfRange(8, 12)
+      val stamp = ByteBuffer.wrap(hPkt.data, 12, 4).int + 1
+      val key = md5Bytes(tokenBytes)
+      val iv = md5Bytes(key + tokenBytes)
+
+      val reqId = ((System.currentTimeMillis() / 1000) % 90000 + 1).toInt()
+      val jsonBytes = (
+        JSONObject()
+          .put("id", reqId)
+          .put("method", method)
+          .put("params", JSONArray(paramsJsonArray))
+          .toString() + "\u0000"
+        ).toByteArray(Charsets.UTF_8)
+
+      val encPayload = Cipher.getInstance("AES/CBC/PKCS5Padding").apply {
+        init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), IvParameterSpec(iv))
+      }.doFinal(jsonBytes)
+
+      val totalLen = 32 + encPayload.size
+      val packet = ByteBuffer.allocate(totalLen).apply {
+        put(0x21.toByte())
+        put(0x31.toByte())
+        putShort(totalLen.toShort())
+        putInt(0)
+        put(didBytes)
+        putInt(stamp)
+        put(tokenBytes)
+        put(encPayload)
+      }.array()
+
+      val checksum = md5Bytes(packet)
+      System.arraycopy(checksum, 0, packet, 16, 16)
+
+      sock.send(DatagramPacket(packet, packet.size, addr, 54321))
+      val rBuf = ByteArray(2048)
+      val rPkt = DatagramPacket(rBuf, rBuf.size)
+      sock.receive(rPkt)
+
+      var respTxt = ""
+      if (rPkt.length > 32) {
+        val dec = Cipher.getInstance("AES/CBC/PKCS5Padding").apply {
+          init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), IvParameterSpec(iv))
+        }.doFinal(rPkt.data.copyOfRange(32, rPkt.length))
+        respTxt = String(dec, Charsets.UTF_8).trimEnd('\u0000')
+      }
+      mapOf("ok" to true, "response" to respTxt, "message" to "Equipo Xiaomi controlado en $ip")
+    } catch (e: Exception) {
+      mapOf("ok" to false, "message" to "Xiaomi ($ip:54321) no respondió: ${e.message ?: "timeout"}")
+    } finally {
+      try { sock?.close() } catch (_: Exception) {}
+    }
+  }
+
+  private fun crc8Maxim(bytes: ByteArray): Int {
+    var crc = 0
+    for (b in bytes) {
+      crc = crc xor (b.toInt() and 0xFF)
+      repeat(8) {
+        crc = if ((crc and 1) != 0) (crc ushr 1) xor 0x8C else (crc ushr 1)
+      }
+    }
+    return crc and 0xFF
+  }
+
+  private fun buildMideaAcInnerCommand(powerOn: Boolean, tempC: Int, modeInt: Int): ByteArray {
+    val clampedTemp = tempC.coerceIn(17, 30)
+    val clampedMode = modeInt.coerceIn(1, 5)
+    val frame = ByteArray(35)
+    frame[0] = 0xAA.toByte()
+    frame[1] = 0x23.toByte()
+    frame[2] = 0xAC.toByte()
+    frame[9] = 0x02.toByte()
+    frame[10] = 0x40.toByte()
+    frame[11] = ((if (powerOn) 0x01 else 0x00) or 0x42).toByte()
+    frame[12] = (((clampedTemp - 16) and 0x0F) or ((clampedMode and 0x07) shl 5)).toByte()
+    frame[13] = 102.toByte() // auto fan
+    frame[17] = 0x30.toByte()
+    frame[20] = 0x10.toByte() // screen display on
+    frame[33] = crc8Maxim(frame.copyOfRange(10, 33)).toByte()
+    var sum = 0
+    for (i in 1..33) sum += (frame[i].toInt() and 0xFF)
+    frame[34] = ((sum.inv() + 1) and 0xFF).toByte()
+    return frame
+  }
+
+  private fun buildMidea5a5aPacket(deviceId: Long, innerCmd: ByteArray): ByteArray {
+    val signSeed = "xhdiwjnchekd4d512chdjx5d8e4c394D2D7S".toByteArray(Charsets.UTF_8)
+    val ecbKey = md5Bytes(signSeed)
+    val encInner = Cipher.getInstance("AES/ECB/PKCS5Padding").apply {
+      init(Cipher.ENCRYPT_MODE, SecretKeySpec(ecbKey, "AES"))
+    }.doFinal(innerCmd)
+
+    val hdr = ByteArray(40)
+    hdr[0] = 0x5A.toByte()
+    hdr[1] = 0x5A.toByte()
+    hdr[2] = 0x01.toByte()
+    hdr[3] = 0x11.toByte()
+    val totalLen = 40 + encInner.size + 16
+    hdr[4] = (totalLen and 0xFF).toByte()
+    hdr[5] = ((totalLen ushr 8) and 0xFF).toByte()
+    hdr[6] = 0x20.toByte()
+
+    val tsHex = SimpleDateFormat("yyyyMMddHHmmss", Locale.US).format(Date()) + "0000"
+    val tsBytes = hexToBytes(tsHex)
+    System.arraycopy(tsBytes, 0, hdr, 12, minOf(8, tsBytes.size))
+
+    for (i in 0 until 8) {
+      hdr[20 + i] = ((deviceId ushr (i * 8)) and 0xFFL).toByte()
+    }
+
+    val preMd5 = hdr + encInner
+    val tailMd5 = md5Bytes(preMd5 + signSeed)
+    return preMd5 + tailMd5
+  }
+
+  private fun executeMideaAcCommand(
+    rawIp: String,
+    deviceIdStr: String,
+    rawTokenHex: String,
+    rawKeyHex: String,
+    powerOn: Boolean,
+    tempC: Int,
+    modeInt: Int
+  ): Map<String, Any> {
+    val ip = rawIp.trim()
+    val devId = deviceIdStr.trim().toLongOrNull() ?: 0L
+    val cleanToken = rawTokenHex.trim().replace(Regex("[^0-9A-Fa-f]"), "")
+    val cleanKey = rawKeyHex.trim().replace(Regex("[^0-9A-Fa-f]"), "")
+
+    val packet5a5a = buildMidea5a5aPacket(devId, buildMideaAcInnerCommand(powerOn, tempC, modeInt))
+    var sock: Socket? = null
+    return try {
+      sock = Socket()
+      sock.connect(InetSocketAddress(ip, 6444), 2400)
+      sock.soTimeout = 2400
+      val out = sock.getOutputStream()
+      val input = sock.getInputStream()
+
+      if (cleanToken.length == 128 && cleanKey.length == 64) {
+        val tokenBytes = hexToBytes(cleanToken)
+        val keyBytes = hexToBytes(cleanKey)
+        val zeroIv = IvParameterSpec(ByteArray(16))
+
+        // 8370 Handshake (msgtype = 0x00)
+        val hsOut = ByteBuffer.allocate(6 + 2 + tokenBytes.size).apply {
+          put(0x83.toByte())
+          put(0x70.toByte())
+          putShort(tokenBytes.size.toShort())
+          put(0x20.toByte())
+          put(0x00.toByte())
+          putShort(0)
+          put(tokenBytes)
+        }.array()
+        out.write(hsOut)
+        out.flush()
+
+        val hsResp = ByteArray(128)
+        var readTotal = 0
+        while (readTotal < 72) {
+          val n = input.read(hsResp, readTotal, hsResp.size - readTotal)
+          if (n <= 0) break
+          if (readTotal == 0 && n == 1 && hsResp[0] == 0.toByte()) continue
+          readTotal += n
+        }
+        if (readTotal < 72) {
+          return mapOf("ok" to false, "message" to "Aire Midea V3 rechazó Token/Key ($readTotal bytes).")
+        }
+
+        val encPayload = hsResp.copyOfRange(8, 40)
+        val sign = hsResp.copyOfRange(40, 72)
+        val plain = Cipher.getInstance("AES/CBC/NoPadding").apply {
+          init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), zeroIv)
+        }.doFinal(encPayload)
+
+        if (!sha256Bytes(plain).contentEquals(sign)) {
+          return mapOf("ok" to false, "message" to "Key de Midea V3 inválida (falló firma SHA-256).")
+        }
+        val tcpKey = ByteArray(32) { i -> (plain[i].toInt() xor keyBytes[i].toInt()).toByte() }
+
+        // Wrap 5A5A packet inside 8370 encrypted frame (msgtype = 0x06)
+        val rawBodyLen = packet5a5a.size
+        val padLen = if ((rawBodyLen + 2) % 16 == 0) 0 else 16 - ((rawBodyLen + 2) % 16)
+        val padBytes = ByteArray(padLen).also { SecureRandom().nextBytes(it) }
+        val innerPlain = ByteBuffer.allocate(2 + rawBodyLen + padLen).apply {
+          putShort(1)
+          put(packet5a5a)
+          put(padBytes)
+        }.array()
+
+        val sizeField = rawBodyLen + padLen + 32
+        val frameHdr = ByteBuffer.allocate(6).apply {
+          put(0x83.toByte())
+          put(0x70.toByte())
+          putShort(sizeField.toShort())
+          put(0x20.toByte())
+          put(((padLen shl 4) or 0x06).toByte())
+        }.array()
+
+        val shaSign = sha256Bytes(frameHdr + innerPlain)
+        val encCmd = Cipher.getInstance("AES/CBC/NoPadding").apply {
+          init(Cipher.ENCRYPT_MODE, SecretKeySpec(tcpKey, "AES"), zeroIv)
+        }.doFinal(innerPlain)
+
+        out.write(frameHdr + encCmd + shaSign)
+        out.flush()
+        try { input.read(ByteArray(256)) } catch (_: Exception) {}
+        return mapOf("ok" to true, "message" to "Aire Midea V3 controlado localmente ($ip)")
+      }
+
+      // Midea V2 direct 5A5A over TCP :6444
+      out.write(packet5a5a)
+      out.flush()
+      val rBuf = ByteArray(256)
+      val rLen = try { input.read(rBuf) } catch (_: Exception) { -1 }
+      if (rLen >= 6 && rBuf[0] == 0x83.toByte() && rBuf[1] == 0x70.toByte()) {
+        return mapOf(
+          "ok" to false,
+          "token" to "NEEDS_V3_KEY",
+          "message" to "Este aire Midea usa protocolo V3 (8370): configura su Token y Key en Configurar Clave."
+        )
+      }
+      mapOf("ok" to true, "message" to "Aire Midea controlado localmente ($ip)")
+    } catch (e: Exception) {
+      mapOf("ok" to false, "message" to "Aire Midea ($ip:6444) no respondió: ${e.message ?: "fallo TCP"}")
+    } finally {
+      try { sock?.close() } catch (_: Exception) {}
     }
   }
 
@@ -2002,6 +2949,26 @@ class LanScannerModule : Module() {
 
     AsyncFunction("tuyaLocalCommandAsync") { ip: String, deviceId: String, localKey: String, dpsJson: String, version: String ->
       executeTuyaLocalCommand(ip, deviceId, localKey, dpsJson, version)
+    }
+
+    AsyncFunction("tuyaFetchCloudKeysAsync") { accessId: String, accessSecret: String, region: String ->
+      executeTuyaFetchCloudKeys(accessId, accessSecret, region)
+    }
+
+    AsyncFunction("tuyaCloudCommandAsync") { accessId: String, accessSecret: String, region: String, deviceId: String, commandsJsonArray: String ->
+      executeTuyaCloudCommand(accessId, accessSecret, region, deviceId, commandsJsonArray)
+    }
+
+    AsyncFunction("tapoCommandAsync") { ip: String, email: String, password: String, payloadJson: String ->
+      executeTapoCommand(ip, email, password, payloadJson)
+    }
+
+    AsyncFunction("miioCommandAsync") { ip: String, tokenHex: String, method: String, paramsJsonArray: String ->
+      executeMiioCommand(ip, tokenHex, method, paramsJsonArray)
+    }
+
+    AsyncFunction("mideaAcCommandAsync") { ip: String, deviceIdStr: String, tokenHex: String, keyHex: String, powerOn: Boolean, tempC: Int, modeInt: Int ->
+      executeMideaAcCommand(ip, deviceIdStr, tokenHex, keyHex, powerOn, tempC, modeInt)
     }
 
     AsyncFunction("isGeminiAppInstalledAsync") {

@@ -315,6 +315,26 @@ public class LanScannerModule: Module {
       return ["ok": false, "message": "Control Tuya TCP local disponible en Android."]
     }
 
+    AsyncFunction("tuyaFetchCloudKeysAsync") { (_: String, _: String, _: String) -> [String: Any] in
+      return ["ok": false, "message": "Sincronización Tuya disponible en Android."]
+    }
+
+    AsyncFunction("tuyaCloudCommandAsync") { (_: String, _: String, _: String, _: String, _: String) -> [String: Any] in
+      return ["ok": false, "message": "Control Tuya disponible en Android."]
+    }
+
+    AsyncFunction("tapoCommandAsync") { (_: String, _: String, _: String, _: String) -> [String: Any] in
+      return ["ok": false, "message": "Control local Tapo KLAP disponible en Android."]
+    }
+
+    AsyncFunction("miioCommandAsync") { (_: String, _: String, _: String, _: String) -> [String: Any] in
+      return ["ok": false, "message": "Control UDP Xiaomi miIO disponible en Android."]
+    }
+
+    AsyncFunction("mideaAcCommandAsync") { (_: String, _: String, _: String, _: String, _: Bool, _: Int, _: Int) -> [String: Any] in
+      return ["ok": false, "message": "Control TCP Midea disponible en Android."]
+    }
+
     AsyncFunction("isGeminiAppInstalledAsync") { () -> Bool in
       var installed = false
       DispatchQueue.main.sync {

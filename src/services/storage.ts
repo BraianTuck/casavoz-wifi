@@ -5,11 +5,18 @@ import { AppSettings, SmartDevice } from '../types/devices';
 
 const SETTINGS_KEY = '@casavoz_settings_v2';
 const HA_TOKEN_SECRET = 'casavoz_ha_token';
+const TAPO_PASS_SECRET = 'casavoz_tapo_password';
+const TUYA_SECRET_KEY = 'casavoz_tuya_access_secret';
 const SAVED_LAN_DEVICES_KEY = '@casavoz_lan_devices_v2';
 
 export const DEFAULT_SETTINGS: AppSettings = {
   haUrl: 'http://homeassistant.local:8123',
   haToken: '',
+  tapoEmail: '',
+  tapoPassword: '',
+  tuyaAccessId: '',
+  tuyaAccessSecret: '',
+  tuyaRegion: 'us',
   subnetPrefix: '192.168.1',
   ttsEnabled: true,
   assistantName: 'Nova',
@@ -46,15 +53,19 @@ async function getSecret(key: string): Promise<string> {
 
 export async function loadSettings(): Promise<AppSettings> {
   try {
-    const [raw, haToken] = await Promise.all([
+    const [raw, haToken, tapoPassword, tuyaAccessSecret] = await Promise.all([
       AsyncStorage.getItem(SETTINGS_KEY),
       getSecret(HA_TOKEN_SECRET),
+      getSecret(TAPO_PASS_SECRET),
+      getSecret(TUYA_SECRET_KEY),
     ]);
     const parsed = raw ? JSON.parse(raw) : {};
     return {
       ...DEFAULT_SETTINGS,
       ...parsed,
       haToken,
+      tapoPassword: tapoPassword || parsed.tapoPassword || '',
+      tuyaAccessSecret: tuyaAccessSecret || parsed.tuyaAccessSecret || '',
     };
   } catch {
     return DEFAULT_SETTINGS;
@@ -62,10 +73,12 @@ export async function loadSettings(): Promise<AppSettings> {
 }
 
 export async function saveSettings(settings: AppSettings): Promise<void> {
-  const { haToken, ...publicSettings } = settings;
+  const { haToken, tapoPassword, tuyaAccessSecret, ...publicSettings } = settings;
   await Promise.all([
     AsyncStorage.setItem(SETTINGS_KEY, JSON.stringify(publicSettings)),
     setSecret(HA_TOKEN_SECRET, haToken.trim()),
+    setSecret(TAPO_PASS_SECRET, tapoPassword),
+    setSecret(TUYA_SECRET_KEY, tuyaAccessSecret.trim()),
   ]);
 }
 
